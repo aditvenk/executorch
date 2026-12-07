@@ -21,6 +21,7 @@
 #include <mlx/fast.h>
 #include <mlx/mlx.h>
 #include <mlx/ops.h>
+#include <mlx/primitives.h>
 
 #include <algorithm>
 #include <atomic>
@@ -333,10 +334,22 @@ inline void exec_sdpa(const SdpaNode& n, ExecutionState& st, StreamOrDevice s) {
   st.set_tensor(n.out, std::move(out));
 }
 
-// Reads a 1-D int32/int64 tensor on the host. Free for a materialized input;
-// only indices computed in the graph, which can be a strided view, cost a sync.
+inline bool is_shape_only(const ::mlx::core::Primitive& primitive) {
+  const std::string_view name = primitive.name();
+  return name == "ExpandDims" || name == "Reshape" || name == "Squeeze";
+}
+
+// Reads a 1-D int32/int64 tensor on the host. Free for a materialized input and
+// for a shape-only view of one (expand_dims, reshape, squeeze); other indices
+// computed in the graph, which can be a strided view, cost a sync, which waits
+// for all work already submitted to the stream.
 inline std::vector<int64_t>
 read_host_indices(array a, const char* op, StreamOrDevice s) {
+  while (a.status() == array::Status::unscheduled && a.has_primitive() &&
+         a.inputs().size() == 1 && a.inputs()[0].dtype() == a.dtype() &&
+         is_shape_only(a.primitive())) {
+    a = a.inputs()[0];
+  }
   eval(a);
   if (!a.flags().row_contiguous) {
     a = contiguous(a, false, s);
@@ -2090,6 +2103,11 @@ class Interpreter {
     accounting_calls_.store(0, std::memory_order_relaxed);
   }
 
+  // See kSubmitIntervalKey in backend_options.h. 0 (the default) disables.
+  void set_submit_interval(size_t instructions) {
+    submit_interval_ = instructions;
+  }
+
   void run(
       const MLXProgram& prog,
       ExecutionState& st,
@@ -2104,6 +2122,8 @@ class Interpreter {
       ExecutionState& st,
       StreamOrDevice stream = {}) const {
     size_t pending_bytes = 0;
+    submit_roots_.clear();
+    submit_pending_ = 0;
     run_chain(
         prog,
         chain_idx,
@@ -2111,6 +2131,8 @@ class Interpreter {
         stream,
         pending_bytes,
         /*accumulate_only=*/false);
+    // The caller evaluates the outputs, which reach whatever is left.
+    submit_roots_.clear();
   }
 
   // Nested chains (IF branches, SCAN bodies) share the caller's counter and
@@ -2174,6 +2196,18 @@ class Interpreter {
       // Release before evaluating, so the barrier skips dead temps.
       if (last_use != nullptr) {
         release_temp_slots(instr, st, *last_use, static_cast<uint32_t>(idx));
+      }
+
+      // Like the threshold, submission waits for the enclosing chain.
+      if (submit_interval_ != 0) {
+        collect_submit_roots(instr, st);
+        if (!accumulate_only && submit_pending_ >= submit_interval_) {
+          if (!submit_roots_.empty()) {
+            ::mlx::core::async_eval(submit_roots_);
+            submit_roots_.clear();
+          }
+          submit_pending_ = 0;
+        }
       }
 
       ++idx;
@@ -2256,6 +2290,32 @@ class Interpreter {
 
   size_t eval_threshold_bytes_{0};
   inline static std::atomic<uint64_t> accounting_calls_{0};
+
+  // The instruction's tensors that stay live and are not yet scheduled. Later
+  // instructions read them, so scheduling them schedules everything built
+  // before; tensors released here are reached through their readers.
+  void collect_submit_roots(const Instruction& instr, ExecutionState& st)
+      const {
+    if (instr.op == OpCode::IF || instr.op == OpCode::SCAN) {
+      return;
+    }
+    for_each_tid(instr, [&](Tid id) {
+      if (id.idx < st.num_constants || st.is_mutable_buffer(id)) {
+        return;
+      }
+      const uint32_t slot = st.tensor_index(id);
+      if (slot < st.tensors.size() && st.tensors[slot].has_value() &&
+          st.tensors[slot]->status() ==
+              ::mlx::core::array::Status::unscheduled) {
+        submit_roots_.push_back(*st.tensors[slot]);
+      }
+    });
+    ++submit_pending_;
+  }
+
+  size_t submit_interval_{0};
+  mutable std::vector<::mlx::core::array> submit_roots_;
+  mutable size_t submit_pending_{0};
 
   void exec_if(
       const MLXProgram& prog,

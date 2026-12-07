@@ -10,6 +10,7 @@
 #include <executorch/examples/models/muse-glimmer/runtime/prompt_preparation.h>
 #include <executorch/extension/tensor/tensor_ptr.h>
 #include <functional>
+#include <optional>
 
 namespace executorch::extension::llm {
 
@@ -30,6 +31,9 @@ class MuseGlimmerMaterializer final {
       const std::vector<batching::Input>& inputs,
       const EncodeImage& encode_image,
       const EmbedText& embed_text) const;
+  // The token of every row, in order, when no row is an image row.
+  std::optional<std::vector<int64_t>> text_tokens(
+      const std::vector<batching::Input>& inputs) const;
 
  private:
   std::shared_ptr<const MuseGlimmerPreparationSpec> spec_;

@@ -129,4 +129,42 @@ runtime::Result<TensorPtr> MuseGlimmerMaterializer::materialize(
   return output;
 }
 
+std::optional<std::vector<int64_t>> MuseGlimmerMaterializer::text_tokens(
+    const std::vector<batching::Input>& inputs) const {
+  if (!spec_) {
+    return std::nullopt;
+  }
+  std::vector<int64_t> tokens;
+  for (const auto& input : inputs) {
+    const auto* raw = std::get_if<batching::TokenInputPtr>(&input.payload);
+    const auto* prepared = raw
+        ? nullptr
+        : static_cast<const MuseGlimmerPreparedInput*>(
+              std::get<batching::PreparedInputPtr>(input.payload).get());
+    if ((raw && !*raw) || (!raw && (!prepared || !accepts(*prepared)))) {
+      return std::nullopt;
+    }
+    const auto* backing = prepared ? prepared->backing_.get() : nullptr;
+    const size_t total = raw ? (*raw)->size() : prepared->size();
+    if (input.size == 0 || input.offset > total ||
+        input.size > total - input.offset) {
+      return std::nullopt;
+    }
+    for (size_t offset = input.offset; offset < input.offset + input.size;
+         ++offset) {
+      const size_t index = prepared ? prepared->start_ + offset : offset;
+      if (backing && index >= backing->image_span_.offset &&
+          index - backing->image_span_.offset < backing->image_span_.size) {
+        return std::nullopt;
+      }
+      const auto token = raw ? (**raw)[index] : (*backing->tokens_)[index];
+      if (token >= static_cast<uint64_t>(spec_->vocab_size)) {
+        return std::nullopt;
+      }
+      tokens.push_back(static_cast<int64_t>(token));
+    }
+  }
+  return tokens;
+}
+
 } // namespace executorch::extension::llm

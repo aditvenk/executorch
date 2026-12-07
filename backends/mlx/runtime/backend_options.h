@@ -72,6 +72,28 @@ inline constexpr char kSkipMutableBufferInitKey[] = "skip_mutable_buffer_init";
 // against measurements rather than expecting the value to bound RSS.
 inline constexpr char kEvalThresholdBytesKey[] = "eval_threshold_bytes";
 
+// Per-model runtime-spec key. Value N means: while running a method, submit
+// the graph built so far for asynchronous GPU execution every N instructions
+// (branch and loop bodies included), so the GPU starts on the first part of a
+// method while the interpreter builds the rest. 0/unset builds the whole
+// method's graph before anything runs.
+//
+// WHY: building the graph is host work proportional to the instructions run.
+// Without submission it sits between consecutive forwards with the GPU idle;
+// with it only the first N instructions do. Results are unchanged: the graph is
+// the same, only scheduled in parts, and each submission returns without
+// waiting for the GPU (MLX bounds the command buffers in flight, so a long
+// method paces itself to the GPU).
+inline constexpr char kSubmitIntervalKey[] = "submit_interval";
+
+// Runtime-spec key. Value N means: limit MLX's buffer cache to N MiB
+// (mlx::core::set_cache_limit). Freed buffers beyond the limit go back to the
+// system, so the footprint stays bounded without clear_cache_interval's
+// per-execute flush and the cold-cache reallocation after it. Like
+// clear_cache_interval it is process-global; the last handle loaded with the
+// key sets it. 0/unset leaves MLX's default.
+inline constexpr char kCacheLimitMBKey[] = "cache_limit_mb";
+
 } // namespace mlx
 } // namespace backends
 } // namespace executorch

@@ -354,6 +354,11 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
         PRIVATE muse_glimmer_batching_runtime
       )
       executorch_target_copy_mlx_metallib(muse_glimmer_helion_attention_test)
+      add_executable(muse_glimmer_mlx_overlap_test tests/mlx_overlap_test.cpp)
+      target_link_libraries(
+        muse_glimmer_mlx_overlap_test PRIVATE muse_glimmer_batching_runtime
+      )
+      executorch_target_copy_mlx_metallib(muse_glimmer_mlx_overlap_test)
     endif()
     if(MUSE_GLIMMER_BUILD_CI_SMOKE)
       add_executable(
@@ -409,6 +414,10 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       endif()
       add_test(NAME muse_glimmer_helion_attention
                COMMAND muse_glimmer_helion_attention_test
+      )
+      # Without a model it checks the greedy argmax paths only.
+      add_test(NAME muse_glimmer_mlx_overlap
+               COMMAND muse_glimmer_mlx_overlap_test
       )
     endif()
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "cuda")

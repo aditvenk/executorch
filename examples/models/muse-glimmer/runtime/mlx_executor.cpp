@@ -8,9 +8,11 @@
 #include <executorch/examples/models/muse-glimmer/runtime/mlx_executor.h>
 
 #include <executorch/backends/mlx/runtime/backend_options.h>
+#include <executorch/backends/mlx/runtime/mlx_program_run.h>
 #include <executorch/examples/models/muse-glimmer/runtime/engine/dflash2_sampling.h>
 #include <executorch/examples/models/muse-glimmer/runtime/engine/sampling.h>
 #include <executorch/examples/models/muse-glimmer/runtime/helion_attention.h>
+#include <executorch/examples/models/muse-glimmer/runtime/mlx_greedy.h>
 #include <executorch/examples/models/muse-glimmer/runtime/model_embeddings.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
@@ -20,6 +22,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <limits>
@@ -57,6 +62,60 @@ std::mt19937 draw_rng(uint64_t seed, batching::Position position, int purpose) {
       static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32)};
   return std::mt19937(words);
 }
+
+namespace mx = ::mlx::core;
+
+// Submits one forward over text rows: embed_text, the decoder and, when rows
+// are selected, the greedy token of each. Returns false, having submitted
+// nothing, when the cache refuses the step. Caller holds lock_graph().
+bool submit_forward(
+    void* embed,
+    void* forward,
+    mx::Dtype activation,
+    cache::BatchControl& ctl,
+    const mx::array& tokens,
+    std::vector<int64_t> positions,
+    std::vector<int64_t> selectors,
+    const std::vector<int32_t>& seq_ids,
+    std::optional<mx::array>& predictions) {
+  const int n = static_cast<int>(positions.size());
+  const bool select = !selectors.empty();
+  if (!select) {
+    selectors.push_back(n - 1);
+  }
+  const int rows = static_cast<int>(selectors.size());
+  if (!ctl.declare_step(seq_ids)) {
+    return false;
+  }
+  const auto stream = backends::mlx::program_stream(forward);
+  // Same conversion as an MLX method output written to an ET tensor.
+  auto embeddings = mx::contiguous(
+      backends::mlx::run_program(embed, {tokens}, stream).at(0),
+      /*allow_col_major=*/false,
+      stream);
+  if (embeddings.dtype() != activation) {
+    embeddings = mx::astype(embeddings, activation, stream);
+  }
+  auto logits = backends::mlx::run_program(
+                    forward,
+                    {embeddings,
+                     mx::array(positions.begin(), {n}, mx::int64),
+                     mx::array(selectors.begin(), {rows}, mx::int64)},
+                    stream)
+                    .at(0);
+  if (select) {
+    predictions = mx::reshape(
+        muse_glimmer::greedy_tokens(logits, stream), {rows}, stream);
+  } else {
+    predictions.reset();
+  }
+  if (predictions) {
+    mx::async_eval(*predictions);
+  } else {
+    mx::async_eval(logits);
+  }
+  return true;
+}
 } // namespace
 
 struct MuseGlimmerMLXExecutor::DFlash {
@@ -88,7 +147,14 @@ MuseGlimmerMLXExecutor::MuseGlimmerMLXExecutor(
           std::move(pos_embed_path))),
       max_sessions_(max_sessions) {}
 
-MuseGlimmerMLXExecutor::~MuseGlimmerMLXExecutor() = default;
+MuseGlimmerMLXExecutor::~MuseGlimmerMLXExecutor() {
+  // GPU steps return with work still queued (prefill chunks without an output),
+  // and that work reads the weights module_ owns.
+  if (forward_program_ != nullptr) {
+    auto lock = backends::mlx::lock_graph();
+    mx::synchronize(backends::mlx::program_stream(forward_program_));
+  }
+}
 
 runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
     const MuseGlimmerBackendConfig& config) {
@@ -422,15 +488,35 @@ bool MuseGlimmerMLXExecutor::initialize() {
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
-    runtime::BackendOptions<2> options;
-    auto error = options.set_option(backends::mlx::kClearCacheIntervalKey, 1);
+    // Submit the decoder's graph in parts while building it, and bound MLX's
+    // buffer cache instead of flushing it after every forward.
+    const char* submit_env = std::getenv("MG_SUBMIT_INTERVAL");
+    const char* cache_env = std::getenv("MG_CACHE_LIMIT_MB");
+    const int submit =
+        submit_env && *submit_env ? std::max(0, std::atoi(submit_env)) : 64;
+    const int cache_mb =
+        cache_env && *cache_env ? std::max(0, std::atoi(cache_env)) : 1024;
+    // Two options here and the cache key the install guard adds.
+    runtime::BackendOptions<3> options;
+    auto error = options.set_option(backends::mlx::kSubmitIntervalKey, submit);
     if (error == Error::Ok) {
+      error = options.set_option(backends::mlx::kCacheLimitMBKey, cache_mb);
+    }
+    std::vector<void*> forward_handles, embed_handles;
+    if (error == Error::Ok) {
+      backends::mlx::HandleCapture capture;
       error = batching::load_method_with_cache(
           *module_, kDecoder, kBackend, install_guard_, options);
+      forward_handles = capture.handles();
     }
     if (error == Error::Ok && dflash_) {
       error = batching::load_method_with_cache(
           *module_, "draft_forward", kBackend, *dflash_->guard, options);
+    }
+    if (error == Error::Ok) {
+      backends::mlx::HandleCapture capture;
+      error = module_->load_method("embed_text");
+      embed_handles = capture.handles();
     }
     if (error == Error::Ok) {
       error = embeddings_->initialize(*module_);
@@ -451,6 +537,29 @@ bool MuseGlimmerMLXExecutor::initialize() {
           dflash_->block,
           dflash_->verify_block - 1);
     }
+    // GPU steps run each method's one MLX program directly.
+    const auto single_program = [&](const char* name,
+                                    const std::vector<void*>& handles) {
+      const auto meta = module_->method_meta(name);
+      return handles.size() == 1 && meta.ok() && meta->num_backends() == 1 &&
+          meta->num_instructions() == 1;
+    };
+    if (!dflash_ && !target_taps_ &&
+        single_program(kDecoder, forward_handles) &&
+        single_program("embed_text", embed_handles)) {
+      forward_program_ = forward_handles.front();
+      embed_program_ = embed_handles.front();
+    }
+    const char* gpu_steps = std::getenv("MG_GPU_STEPS");
+    configure_gpu_steps(
+        !gpu_steps || !*gpu_steps || std::strcmp(gpu_steps, "0") != 0);
+    std::fprintf(
+        stderr,
+        "Muse Glimmer MLX: gpu steps %s, submit every %d instructions (0 = "
+        "off), cache limit %d MB (0 = MLX's default)\n",
+        gpu_steps_ ? "on" : (gpu_steps_available() ? "off" : "unavailable"),
+        submit,
+        cache_mb);
     return true;
 #if ET_HAS_EXCEPTIONS
   } catch (const std::exception& error) {
@@ -687,6 +796,12 @@ std::optional<batching::Token> MuseGlimmerMLXExecutor::sample_row(
         params.top_p);
     auto rng = draw_rng(it->second.seed, prediction_position, 0);
     return muse_glimmer::categorical_sample(rng, p.data(), p.size());
+  }
+  if (params.temperature == 0) {
+    return static_cast<batching::Token>(muse_glimmer::greedy_argmax(
+        logits.const_data_ptr<float>() +
+            static_cast<size_t>(row) * spec_->vocab_size,
+        spec_->vocab_size));
   }
   Sampler sampler(
       spec_->vocab_size,
@@ -989,6 +1104,9 @@ bool MuseGlimmerMLXExecutor::execute_impl(
     if (!initialized_) {
       return false;
     }
+    if (gpu_steps_ && !verification && gpu_eligible(batch)) {
+      return execute_gpu(batch, out);
+    }
     auto rewinds = validate_batch(batch);
     if (!rewinds.ok()) {
       ET_LOG(Error, "Muse Glimmer rejected an invalid batch");
@@ -1162,6 +1280,133 @@ bool MuseGlimmerMLXExecutor::execute_impl(
     return false;
   }
 #endif
+}
+
+void MuseGlimmerMLXExecutor::configure_gpu_steps(bool enabled) {
+  gpu_steps_ = enabled && gpu_steps_available();
+}
+
+std::optional<int> MuseGlimmerMLXExecutor::backend_position(
+    batching::SessionId session) const {
+  const auto it = sessions_.find(session);
+  if (it == sessions_.end()) {
+    return std::nullopt;
+  }
+  return ctl_->pos(it->second.seq_id);
+}
+
+bool MuseGlimmerMLXExecutor::gpu_eligible(
+    const batching::BatchInput& batch) const {
+  if (batch.inputs.empty()) {
+    return false;
+  }
+  for (const auto& input : batch.inputs) {
+    const auto it = sessions_.find(input.sid);
+    if (it == sessions_.end() ||
+        (input.produce_output &&
+         (!it->second.sampling || it->second.sampling->temperature != 0.0f))) {
+      return false;
+    }
+  }
+  return embeddings_->text_tokens(batch.inputs).has_value();
+}
+
+bool MuseGlimmerMLXExecutor::execute_gpu(
+    const batching::BatchInput& batch,
+    batching::BatchOutput& out) {
+  struct Selected {
+    std::vector<size_t> inputs;
+    mx::array predictions;
+  };
+  std::vector<Selected> selected;
+  const auto activation = spec_->activation_dtype == aten::ScalarType::Half
+      ? mx::float16
+      : mx::bfloat16;
+  auto rewinds = validate_batch(batch);
+  if (!rewinds.ok()) {
+    ET_LOG(Error, "Muse Glimmer rejected an invalid batch");
+    return false;
+  }
+  for (const auto& [session, position] : *rewinds) {
+    if (!rewind(sessions_.at(session), position)) {
+      return false;
+    }
+  }
+  size_t input_index = 0;
+  size_t consumed = 0;
+  const size_t width = preferred_batch_tokens();
+  while (input_index < batch.inputs.size()) {
+    std::vector<batching::Input> slices;
+    std::vector<int64_t> positions;
+    std::vector<int32_t> seq_ids;
+    std::vector<int64_t> selectors;
+    std::vector<size_t> selected_inputs;
+    while (input_index < batch.inputs.size() && positions.size() < width) {
+      const auto& input = batch.inputs[input_index];
+      const size_t count =
+          std::min(input.size - consumed, width - positions.size());
+      auto slice = input;
+      slice.offset += consumed;
+      slice.size = count;
+      slice.produce_output =
+          input.produce_output && consumed + count == input.size;
+      const int64_t start = static_cast<int64_t>(slice.position) +
+          static_cast<int64_t>(slice.offset);
+      for (size_t i = 0; i < count; ++i) {
+        positions.push_back(start + static_cast<int64_t>(i));
+      }
+      seq_ids.insert(seq_ids.end(), count, sessions_.at(input.sid).seq_id);
+      if (slice.produce_output) {
+        selectors.push_back(static_cast<int64_t>(positions.size()) - 1);
+        selected_inputs.push_back(input_index);
+      }
+      slices.push_back(std::move(slice));
+      consumed += count;
+      if (consumed == input.size) {
+        ++input_index;
+        consumed = 0;
+      }
+    }
+    auto tokens = embeddings_->text_tokens(slices);
+    if (!tokens || tokens->size() != positions.size()) {
+      return false;
+    }
+    std::optional<mx::array> predictions;
+    {
+      auto lock = backends::mlx::lock_graph();
+      if (!submit_forward(
+              embed_program_,
+              forward_program_,
+              activation,
+              *ctl_,
+              mx::array(
+                  tokens->begin(),
+                  {1, static_cast<int>(tokens->size())},
+                  mx::int64),
+              std::move(positions),
+              std::move(selectors),
+              seq_ids,
+              predictions)) {
+        return false;
+      }
+    }
+    if (predictions) {
+      selected.push_back({std::move(selected_inputs), std::move(*predictions)});
+    }
+  }
+  batching::BatchOutput pending;
+  pending.outputs.resize(batch.inputs.size());
+  for (auto& step : selected) {
+    step.predictions.wait();
+    const auto* tokens = step.predictions.data<uint32_t>();
+    for (size_t row = 0; row < step.inputs.size(); ++row) {
+      const size_t index = step.inputs[row];
+      pending.outputs[index] = batching::Output{
+          batch.inputs[index].sid, {static_cast<batching::Token>(tokens[row])}};
+    }
+  }
+  out = std::move(pending);
+  return true;
 }
 
 } // namespace executorch::extension::llm

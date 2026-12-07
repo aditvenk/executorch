@@ -44,6 +44,14 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
   bool execute(const batching::BatchInput& batch, batching::BatchOutput& out)
       override;
 
+  // Text batches whose outputs are greedy run as one GPU step: embed_text,
+  // forward and argmax stay on the GPU, and only the tokens are read.
+  void configure_gpu_steps(bool enabled);
+  bool gpu_steps_available() const {
+    return forward_program_ != nullptr && embed_program_ != nullptr;
+  }
+  std::optional<int> backend_position(batching::SessionId session) const;
+
  private:
   struct DFlash;
   struct SessionState {
@@ -88,6 +96,10 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
       batching::SessionId session,
       batching::Position prediction_position,
       bool draft = false);
+  bool gpu_eligible(const batching::BatchInput& batch) const;
+  bool execute_gpu(
+      const batching::BatchInput& batch,
+      batching::BatchOutput& out);
 
   // Reverse destruction: vision before its module/mutex, then the module before
   // the registry entry whose cache its delegate resolved.
@@ -103,6 +115,9 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
   bool target_taps_ = false;
   batching::SessionId next_session_ = 1;
   std::unordered_map<batching::SessionId, SessionState> sessions_;
+  void* forward_program_ = nullptr;
+  void* embed_program_ = nullptr;
+  bool gpu_steps_ = false;
 };
 
 } // namespace executorch::extension::llm

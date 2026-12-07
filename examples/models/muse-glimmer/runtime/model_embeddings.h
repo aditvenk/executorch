@@ -60,6 +60,10 @@ class MuseGlimmerModelEmbeddings final {
   runtime::Result<TensorPtr> materialize(
       Module& module,
       const std::vector<batching::Input>& inputs);
+  std::optional<std::vector<int64_t>> text_tokens(
+      const std::vector<batching::Input>& inputs) const {
+    return materializer_.text_tokens(inputs);
+  }
 
  private:
   std::shared_ptr<const MuseGlimmerPreparationSpec> spec_;

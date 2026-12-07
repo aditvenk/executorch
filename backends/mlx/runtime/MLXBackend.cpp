@@ -14,6 +14,7 @@
 #include "MLXLoader.h"
 #include "MLXSequenceCache.h"
 #include "mlx_mutable_state.h"
+#include "mlx_program_run.h"
 
 #ifdef EXECUTORCH_MLX_SWIFTPM_RESOURCES
 #include "SwiftPMMetallibPath.h"
@@ -247,6 +248,72 @@ static std::mutex& mlx_global_mutex() {
   return m;
 }
 
+namespace {
+thread_local HandleCapture* current_capture = nullptr;
+} // namespace
+
+HandleCapture::HandleCapture() : previous_(current_capture) {
+  current_capture = this;
+}
+
+HandleCapture::~HandleCapture() {
+  current_capture = previous_;
+}
+
+void note_created_handle(void* handle) {
+  if (current_capture != nullptr) {
+    current_capture->handles_.push_back(handle);
+  }
+}
+
+std::unique_lock<std::mutex> lock_graph() {
+  return std::unique_lock<std::mutex>(mlx_global_mutex());
+}
+
+::mlx::core::Stream program_stream(void* handle) {
+  return static_cast<MLXHandle*>(handle)->stream;
+}
+
+std::vector<array> run_program(
+    void* handle,
+    const std::vector<array>& inputs,
+    const ::mlx::core::Stream& stream) {
+  auto* h = static_cast<MLXHandle*>(handle);
+  const auto& program = h->program;
+  if (!program.mutated_inputs.empty() ||
+      inputs.size() != program.input_map.size()) {
+    throw std::runtime_error("run_program: unsupported program inputs");
+  }
+  h->state.reset();
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto& slot = program.input_map[i];
+    if (slot.slot_type != SlotType::TensorSlot) {
+      throw std::runtime_error("run_program: non-tensor program input");
+    }
+    if (slot.idx < program.tensor_meta.size() &&
+        program.tensor_meta[slot.idx].has_value() &&
+        resolve_dtype(program.tensor_meta[slot.idx]->scalar_type) !=
+            inputs[i].dtype()) {
+      throw std::runtime_error("run_program: input dtype mismatch");
+    }
+    h->state.set_tensor(Tid{slot.idx}, inputs[i]);
+  }
+  if (mutable_state_rebind_for_execute(h, h->state) != Error::Ok) {
+    throw std::runtime_error("run_program: mutable state rebind failed");
+  }
+  h->interpreter.run(program, h->state, stream);
+  std::vector<array> outputs;
+  outputs.reserve(program.output_map.size());
+  for (const auto& slot : program.output_map) {
+    if (slot.slot_type != SlotType::TensorSlot) {
+      throw std::runtime_error("run_program: non-tensor program output");
+    }
+    outputs.push_back(h->state.const_tensor_ref(Tid{slot.idx}));
+  }
+  h->state.reset();
+  return outputs;
+}
+
 #ifdef EXECUTORCH_MLX_SWIFTPM_RESOURCES
 // Must be called while holding mlx_global_mutex() and before MLX initializes
 // its Metal device. An application-provided path always takes precedence.
@@ -311,6 +378,15 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       if (auto spec = context.get_runtime_spec<int>(kClearCacheIntervalKey);
           spec.ok() && spec.get() > 0) {
         handle->clear_cache_interval_ = spec.get();
+      }
+      if (auto spec = context.get_runtime_spec<int>(kSubmitIntervalKey);
+          spec.ok() && spec.get() > 0) {
+        handle->interpreter.set_submit_interval(
+            static_cast<size_t>(spec.get()));
+      }
+      if (auto spec = context.get_runtime_spec<int>(kCacheLimitMBKey);
+          spec.ok() && spec.get() > 0) {
+        ::mlx::core::set_cache_limit(static_cast<size_t>(spec.get()) << 20);
       }
 
       // Per-model lazy-graph evaluation threshold (optional runtime spec,
@@ -463,6 +539,7 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       // mlx_mutable_state.h); single-session execution is unaffected.
       mutable_state_note_handle(
           handle, &handle->program, &handle->mutable_buffers);
+      note_created_handle(handle);
 
     } catch (const std::exception& e) {
       ET_LOG(Error, "Failed to load MLX program: %s", e.what());
