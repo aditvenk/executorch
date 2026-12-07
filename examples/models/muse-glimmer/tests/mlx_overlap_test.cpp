@@ -28,6 +28,17 @@
 //       per-call hook on synthetic decode calls (N = 1..16, full and sliding,
 //       live 2K/8K/32K, a wrapped ring, declined calls among taken ones).
 //       Outputs must be bitwise equal.
+//   muse_glimmer_mlx_overlap_test --ladder
+//       With MG_HELION_ATTN naming an index with ladder entries: the T-ladder
+//       on synthetic prefill calls of one row less than each rung (full calls
+//       ending exactly where the padded rows reach the buffer's end, sliding
+//       calls in a wrapped ring). Each padded output must match the hook's,
+//       stay within 1.1x of MLX's attention's error against a float64
+//       reference on sampled rows, have every element written (NaN and two
+//       sentinels as the kernels' initial outputs), equal the same entry over
+//       a call whose extra rows hold real queries, and not change when every
+//       key and value the call's rows must not read changes. A full call one
+//       position past that bound must be declined.
 
 #include <executorch/backends/mlx/runtime/MLXAttentionOverride.h>
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
@@ -38,8 +49,10 @@
 #include <executorch/extension/llm/sampler/sampler.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -361,6 +374,8 @@ void test_batched_hook() {
     CHECK(false, "batched hook: MG_HELION_ATTN hooks not installed");
     return;
   }
+  const auto index =
+      llm::helion_attention::load_index(std::getenv("MG_HELION_ATTN"));
   using Kind = seq::AttentionCall::Kind;
   struct Case {
     Kind kind;
@@ -386,7 +401,7 @@ void test_batched_hook() {
   const float scale = 0.34206289052963257f;
   const auto s = mx::default_stream(mx::Device::gpu);
   mx::random::seed(11);
-  int compared = 0, declined = 0;
+  int compared = 0, declined = 0, padded = 0;
   std::vector<int> taken(pool.size());
   for (const int n : {1, 2, 4, 8, 16}) {
     const auto packed = mx::astype(
@@ -430,8 +445,12 @@ void test_batched_hook() {
     CHECK(together.size() == calls.size(), "batched hook: result count");
     std::vector<mx::array> all;
     for (size_t i = 0; i < calls.size() && i < together.size(); ++i) {
+      // Calls on the T-ladder run per call only.
+      const auto match = llm::helion_attention::find_entry(*index, calls[i]);
+      const bool ladder = match.entry && match.rows != 1;
       CHECK(
-          per_call[i].has_value() == together[i].has_value(),
+          ladder ? !together[i]
+                 : per_call[i].has_value() == together[i].has_value(),
           "batched hook: n=%d call %zu taken by one path only",
           n,
           i);
@@ -442,6 +461,10 @@ void test_batched_hook() {
     }
     mx::eval(all);
     for (size_t i = 0; i < calls.size() && i < together.size(); ++i) {
+      if (per_call[i] && !together[i]) {
+        ++padded;
+        continue;
+      }
       if (!per_call[i] || !together[i]) {
         ++declined;
         continue;
@@ -469,9 +492,301 @@ void test_batched_hook() {
         covered ? "never taken: the index must cover it" : "taken");
   }
   std::printf(
-      "batched hook: %d calls bitwise compared, %d declined by both, %d failures\n",
+      "batched hook: %d calls bitwise compared, %d declined by both, %d padded "
+      "per call, %d failures\n",
       compared,
       declined,
+      padded,
+      failures);
+}
+
+namespace {
+
+// max |x - ref| / max |ref| over the sampled rows, and the largest error in
+// bfloat16 ulps of the reference.
+struct Error {
+  double relative = 0, ulps = 0;
+};
+
+Error error_of(
+    const std::vector<float>& x,
+    const std::vector<double>& ref,
+    const std::vector<size_t>& at) {
+  double worst = 0, scale = 0;
+  for (size_t k = 0; k < at.size(); ++k) {
+    worst = std::max(worst, std::abs(x[at[k]] - ref[k]));
+    scale = std::max(scale, std::abs(ref[k]));
+  }
+  if (scale == 0) {
+    return {worst, 0};
+  }
+  return {worst / scale, worst / std::ldexp(1.0, std::ilogb(scale) - 7)};
+}
+
+std::vector<float> host_floats(const mx::array& a, mx::Stream s) {
+  const auto f = mx::reshape(mx::astype(a, mx::float32, s), {-1}, s);
+  mx::eval(f);
+  return std::vector<float>(f.data<float>(), f.data<float>() + f.size());
+}
+
+bool bitwise_equal(const mx::array& a, const mx::array& b, mx::Stream s) {
+  return a.shape() == b.shape() &&
+      mx::array_equal(
+          mx::view(a, mx::uint16, s), mx::view(b, mx::uint16, s), false, s)
+          .item<bool>();
+}
+
+} // namespace
+
+// The T-ladder on synthetic prefill calls (see the header).
+void test_ladder() {
+  const char* path = std::getenv("MG_HELION_ATTN");
+  if (!path || !*path) {
+    CHECK(false, "ladder: MG_HELION_ATTN not set");
+    return;
+  }
+  llm::helion_attention::install_from_env();
+  const auto hook = seq::attention_override();
+  const auto index = llm::helion_attention::load_index(path);
+  using Kind = seq::AttentionCall::Kind;
+  struct Case {
+    Kind kind;
+    int slots, position, rows;
+    bool declines;
+  };
+  const int H = 32, G = 2, D = 128, window = 2048;
+  // One row less than each rung: full calls whose padded rows end at the
+  // buffer's end, sliding calls in a wrapped ring; then a full call one
+  // position past that bound for the largest rung.
+  std::vector<Case> pool;
+  for (const auto& [kind, slots] : std::vector<std::pair<Kind, int>>{
+           {Kind::Full, 2048}, {Kind::Full, 8192}, {Kind::SWA, 2559}}) {
+    const auto rungs = index->rungs.find(
+        {kind == Kind::SWA ? 1 : 0, H, G, D, slots, /*bfloat16*/ 2});
+    if (rungs == index->rungs.end()) {
+      CHECK(false, "ladder: no rungs at %d slots", slots);
+      continue;
+    }
+    for (const int rung : rungs->second) {
+      if (rung > 1) {
+        pool.push_back(
+            {kind,
+             slots,
+             kind == Kind::Full ? slots - rung : 3000 + rung,
+             rung - 1,
+             false});
+      }
+    }
+    const int top = rungs->second.back();
+    if (kind == Kind::Full) {
+      pool.push_back({kind, slots, slots - top + 1, top - 1, true});
+    }
+  }
+  const float scale = 0.34206289052963257f;
+  const auto s = mx::default_stream(mx::Device::gpu);
+  mx::random::seed(7);
+  int padded = 0, exact = 0, sentinel_checked = 0;
+  for (size_t n = 0; n < pool.size(); ++n) {
+    const auto& c = pool[n];
+    const int T = c.rows, live = c.position + T;
+    auto normal = [&](mx::Shape shape) {
+      return mx::astype(
+          mx::random::normal(shape, mx::float32, std::nullopt, s),
+          mx::bfloat16,
+          s);
+    };
+    const auto q = normal({1, H, T, D});
+    const auto k = normal({1, G, c.slots, D});
+    const auto v = normal({1, G, c.slots, D});
+    mx::eval({q, k, v});
+    const seq::AttentionCall call{
+        c.kind,
+        q,
+        k,
+        v,
+        c.position,
+        c.kind == Kind::SWA ? window : 0,
+        scale,
+        s};
+    const auto match = llm::helion_attention::find_entry(*index, call);
+    const auto served = hook ? (*hook)(call) : std::nullopt;
+    if (match.entry && match.rows == T) {
+      ++exact;
+      continue;
+    }
+    if (c.declines) {
+      CHECK(!match.entry && !served, "ladder: case %zu taken", n);
+      continue;
+    }
+    if (!match.entry || match.rows <= T || !served) {
+      CHECK(
+          false,
+          "ladder: case %zu (%s, slots %d, live %d, rows %d) not padded",
+          n,
+          c.kind == Kind::SWA ? "swa" : "full",
+          c.slots,
+          live,
+          T);
+      continue;
+    }
+    ++padded;
+    const int rows = match.rows;
+    const auto out = llm::helion_attention::attend(*match.entry, call, rows);
+    mx::eval(out);
+    CHECK(bitwise_equal(out, *served, s), "ladder: case %zu: hook differs", n);
+    // Every element written: NaN and two sentinels as the initial outputs.
+    std::vector<mx::array> inits;
+    bool sentinel = false;
+    for (const float init :
+         {std::numeric_limits<float>::quiet_NaN(), -77.0f, 77.0f}) {
+      auto entry = *match.entry;
+      if (!entry.partial.init_value) {
+        entry.partial.init_value = init;
+        sentinel = true;
+      }
+      if (entry.combine && !entry.combine->init_value) {
+        entry.combine->init_value = init;
+        sentinel = true;
+      }
+      inits.push_back(llm::helion_attention::attend(entry, call, rows));
+    }
+    sentinel_checked += sentinel;
+    mx::eval(inits);
+    CHECK(
+        !mx::any(mx::isnan(inits[0], s), s).item<bool>(),
+        "ladder: case %zu: NaN with NaN-filled outputs",
+        n);
+    CHECK(
+        bitwise_equal(inits[1], out, s) && bitwise_equal(inits[2], out, s),
+        "ladder: case %zu: an output element depends on the initial value",
+        n);
+    // The same entry over a call whose extra rows hold real queries.
+    const auto q_full = mx::concatenate({q, normal({1, H, rows - T, D})}, 2, s);
+    const seq::AttentionCall full_call{
+        call.kind, q_full, k, v, c.position, call.window, scale, s};
+    const auto full = mx::slice(
+        llm::helion_attention::attend(*match.entry, full_call, rows),
+        {0, 0, 0, 0},
+        {1, H, T, D},
+        s);
+    mx::eval(full);
+    CHECK(
+        bitwise_equal(full, out, s),
+        "ladder: case %zu: rows differ from the entry over real extra rows",
+        n);
+    // Every key and value the call's rows must not read, changed: the rows
+    // stay bitwise equal. Changing only the oldest key row 0 reads changes
+    // row 0.
+    const int lo =
+        c.kind == Kind::SWA ? std::max(0, c.position - window + 1) : 0;
+    std::vector<uint8_t> read(c.slots, 0);
+    for (int p = lo; p < live; ++p) {
+      read[p % c.slots] = 1;
+    }
+    auto changed = [&](const std::vector<uint8_t>& keep) {
+      const auto m = mx::reshape(
+          mx::array(keep.begin(), {c.slots}, mx::bool_), {1, 1, c.slots, 1}, s);
+      const auto k2 = mx::where(m, k, normal({1, G, c.slots, D}), s);
+      const auto v2 = mx::where(m, v, normal({1, G, c.slots, D}), s);
+      const seq::AttentionCall other{
+          call.kind, q, k2, v2, c.position, call.window, scale, s};
+      auto r = llm::helion_attention::attend(*match.entry, other, rows);
+      mx::eval(r);
+      return r;
+    };
+    CHECK(
+        bitwise_equal(changed(read), out, s),
+        "ladder: case %zu: a row read a key it must not",
+        n);
+    std::vector<uint8_t> all_but_oldest(c.slots, 1);
+    all_but_oldest[lo % c.slots] = 0;
+    auto row0 = [&](const mx::array& x) {
+      return mx::slice(x, {0, 0, 0, 0}, {1, H, 1, D}, s);
+    };
+    CHECK(
+        !bitwise_equal(row0(changed(all_but_oldest)), row0(out), s),
+        "ladder: case %zu: row 0 ignores its oldest key",
+        n);
+    // Float64 reference on rows 0, T/2, T-1 of every head, and MLX's
+    // attention on the same keys.
+    const auto slots = mx::remainder(
+        mx::arange(lo, live, mx::int32, s), mx::array(c.slots, mx::int32), s);
+    const auto mlx = mx::fast::scaled_dot_product_attention(
+        q,
+        mx::take(k, slots, 2, s),
+        mx::take(v, slots, 2, s),
+        scale,
+        c.kind == Kind::SWA ? window : -1,
+        "causal",
+        std::nullopt,
+        std::nullopt,
+        false,
+        s);
+    const auto hq = host_floats(q, s), hk = host_floats(k, s),
+               hv = host_floats(v, s), hout = host_floats(out, s),
+               hmlx = host_floats(mlx, s);
+    std::vector<double> ref;
+    std::vector<size_t> at;
+    for (const int t : {0, T / 2, T - 1}) {
+      const int p = c.position + t;
+      const int first = c.kind == Kind::SWA ? std::max(0, p - window + 1) : 0;
+      for (int h = 0; h < H; ++h) {
+        const int g = h / (H / G);
+        std::vector<double> w(p - first + 1);
+        double top = -std::numeric_limits<double>::infinity(), sum = 0;
+        for (int key = first; key <= p; ++key) {
+          const size_t kb =
+              (static_cast<size_t>(g) * c.slots + key % c.slots) * D;
+          double dot = 0;
+          for (int d = 0; d < D; ++d) {
+            dot += double(hq[(static_cast<size_t>(h) * T + t) * D + d]) *
+                hk[kb + d];
+          }
+          w[key - first] = dot * scale;
+          top = std::max(top, w[key - first]);
+        }
+        for (auto& x : w) {
+          x = std::exp(x - top);
+          sum += x;
+        }
+        for (int d = 0; d < D; ++d) {
+          double acc = 0;
+          for (int key = first; key <= p; ++key) {
+            acc += w[key - first] *
+                hv[(static_cast<size_t>(g) * c.slots + key % c.slots) * D + d];
+          }
+          ref.push_back(acc / sum);
+          at.push_back((static_cast<size_t>(h) * T + t) * D + d);
+        }
+      }
+    }
+    const auto ours = error_of(hout, ref, at), theirs = error_of(hmlx, ref, at);
+    const double ratio = ours.relative / std::max(theirs.relative, 1e-12);
+    std::printf(
+        "ladder: %s slots %d live %d rows %d -> %d: error %.3g (%.1f ulp), "
+        "MLX %.3g, ratio %.3f\n",
+        c.kind == Kind::SWA ? "swa" : "full",
+        c.slots,
+        live,
+        T,
+        rows,
+        ours.relative,
+        ours.ulps,
+        theirs.relative,
+        ratio);
+    CHECK(
+        ratio <= 1.1 && (ours.ulps <= 4 || ratio <= 1.001),
+        "ladder: case %zu: error ratio %.3f vs MLX's attention (%.1f ulp)",
+        n,
+        ratio,
+        ours.ulps);
+  }
+  std::printf(
+      "ladder: %d padded calls checked (%d with sentinels), %d exact, "
+      "%d failures\n",
+      padded,
+      sentinel_checked,
+      exact,
       failures);
 }
 
@@ -590,6 +905,11 @@ void compare_tokens(const Record& base, const Record& other, const char* name) {
 }
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string(argv[1]) == "--ladder") {
+    test_ladder();
+    std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures == 0 ? 0 : 1;
+  }
   if (argc >= 2 && std::string(argv[1]) == "--batched-hook") {
     test_batched_hook();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);

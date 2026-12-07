@@ -17,10 +17,11 @@
 //
 // Index: {"window", "kernels": [{"kind": "full"|"swa", "rows", "heads",
 // "kv_heads", "head_dim", "slots", "kv_dtype": "float16"|"bfloat16"|"float32",
-// "scale", "window", "min_live", "max_live", "partial": spec, "combine":
-// spec|null}]}, spec paths relative to the index; specs are MLX metal_kernel
-// records (name, source, header, input_names, output_names, output_shapes,
-// output_dtypes, grid, threadgroup, optional init_value and atomic_outputs).
+// "scale", "window", "min_live", "max_live", "ladder", "partial": spec,
+// "combine": spec|null}]}, spec paths relative to the index; specs are MLX
+// metal_kernel records (name, source, header, input_names, output_names,
+// output_shapes, output_dtypes, grid, threadgroup, optional init_value and
+// atomic_outputs).
 // A sliding-window kernel's window is its entry's "window", else the index's;
 // an entry with neither is not used. Partial inputs: q [G, H/G*T, D],
 // k, v [G, S, D], pos int64 [T], like (q); its outputs, by name: out, or o and
@@ -29,11 +30,24 @@
 // entry per buffer size S; a call whose S has none runs MLX's attention. When
 // several entries match, the last one wins.
 //
+// T-ladder: a call no entry takes runs, if it can, the entry of the smallest
+// larger row count T' among the entries marked "ladder": true that takes the
+// padded call (live = position + T'). q is zero-padded to T' rows, which
+// follow the call's rows, and the extra rows' outputs are dropped; the kernels
+// write no K/V. Full
+// attention needs them inside the buffer (position + T' <= slots); sliding-
+// window attention needs T' <= slots - window + 1. A ladder kernel promises
+// what makes that exact: rows independent of each other, causal masking from
+// pos, and sliding-window slots placed relative to the last row's position, so
+// the extra rows stay hidden from the call's rows and every key those read
+// lies among the slots the kernel places. MG_HELION_LADDER=0 leaves it out.
+//
 // The batched hook takes one layer's decode calls of a step together: every
 // partial after every call's K/V write, q copy and positions, then every
 // combine after every partial, so the partials (and the combines) are encoded
 // together and run concurrently. Same kernels on the same inputs as the
-// per-call hook. MG_BATCHED_ATTN=0 leaves it out.
+// per-call hook; calls on the T-ladder run per call. MG_BATCHED_ATTN=0 leaves
+// it out.
 
 #include <executorch/backends/mlx/runtime/MLXAttentionOverride.h>
 
@@ -116,6 +130,8 @@ struct Entry {
   double scale = 0;
   // A sliding-window kernel's window; unset for full attention.
   std::optional<int> window;
+  // Whether the T-ladder may pad calls with fewer rows to this entry.
+  bool ladder = false;
   // Output indices: the partial's out (no combine), o and lse; the combine's
   // out.
   size_t out = 0, o = 0, lse = 0, combine_out = 0;
@@ -226,26 +242,76 @@ inline std::vector<mx::array> run(
       s);
 }
 
-using Table = std::map<Key, std::vector<Entry>>;
+// A key without its rows: kind, heads, kv heads, head dim, buffer slots, KV
+// dtype.
+using RungKey = std::tuple<int, int, int, int, int, int>;
 
-// The call's entry, or nullptr (MLX's attention). Prints one line per distinct
-// call shape and chosen entry.
-inline const Entry* find_entry(const Table& table, const AttentionCall& c) {
+struct Index {
+  std::map<Key, std::vector<Entry>> table;
+  // The rows with ladder entries per call shape, ascending: the T-ladder's
+  // rungs.
+  std::map<RungKey, std::vector<int>> rungs;
+  bool ladder = true;
+};
+
+// The last entry of `key` (a ladder entry, if `rung`) that takes the call at
+// `live` keys, or nullptr.
+inline const Entry* entry_at(
+    const Index& index,
+    const Key& key,
+    const AttentionCall& c,
+    int live,
+    bool rung = false) {
+  const auto it = index.table.find(key);
+  if (it == index.table.end()) {
+    return nullptr;
+  }
+  const Entry* entry = nullptr;
+  for (const auto& e : it->second) {
+    const bool scale_ok =
+        std::abs(e.scale - c.scale) <= 1e-6 * std::max(1.0, std::abs(e.scale));
+    const bool window_ok = !e.window || *e.window == c.window;
+    if (scale_ok && window_ok && e.min_live <= live && live < e.max_live &&
+        (e.ladder || !rung)) {
+      entry = &e;
+    }
+  }
+  return entry;
+}
+
+// A call's entry and the rows its kernels run: the call's rows, or more on the
+// T-ladder. Without an entry, MLX's attention runs.
+struct Match {
+  const Entry* entry = nullptr;
+  int rows = 0;
+};
+
+// Prints one line per distinct call shape and choice.
+inline Match find_entry(const Index& index, const AttentionCall& c) {
   const int T = c.q.shape(2), H = c.q.shape(1), D = c.q.shape(3);
   const int G = c.k.shape(1), S = c.k.shape(2);
   const int kind = c.kind == AttentionCall::Kind::SWA ? 1 : 0;
   const int kv = dtype_code(c.k.dtype());
   const Key key{kind, T, H, G, D, S, kv};
   const int live = c.position + T;
-  const Entry* entry = nullptr;
+  Match match;
   if (c.q.dtype() == c.k.dtype()) {
-    if (const auto it = table.find(key); it != table.end()) {
-      for (const auto& e : it->second) {
-        const bool scale_ok = std::abs(e.scale - c.scale) <=
-            1e-6 * std::max(1.0, std::abs(e.scale));
-        const bool window_ok = !e.window || *e.window == c.window;
-        if (scale_ok && window_ok && e.min_live <= live && live < e.max_live) {
-          entry = &e;
+    if (const Entry* e = entry_at(index, key, c, live)) {
+      match = {e, T};
+    } else if (const auto it = index.rungs.find({kind, H, G, D, S, kv});
+               index.ladder && it != index.rungs.end()) {
+      for (const int rows : it->second) {
+        if (rows <= T) {
+          continue;
+        }
+        if (kind == 0 ? c.position + rows > S : rows > S - c.window + 1) {
+          break;
+        }
+        const Key padded{kind, rows, H, G, D, S, kv};
+        if (const Entry* e =
+                entry_at(index, padded, c, c.position + rows, true)) {
+          match = {e, rows};
+          break;
         }
       }
     }
@@ -253,7 +319,11 @@ inline const Entry* find_entry(const Table& table, const AttentionCall& c) {
   // Calls are serialized by the MLX graph lock, so this needs no lock of its
   // own.
   static std::set<std::pair<Key, const Entry*>> announced;
-  if (announced.insert({key, entry}).second) {
+  if (announced.insert({key, match.entry}).second) {
+    const std::string choice = !match.entry ? "MLX"
+        : match.rows == T
+        ? "Helion"
+        : "Helion, rows padded to " + std::to_string(match.rows);
     std::fprintf(
         stderr,
         "HELION_ATTN: %s rows=%d heads=%d kv_heads=%d head_dim=%d slots=%d "
@@ -267,21 +337,64 @@ inline const Entry* find_entry(const Table& table, const AttentionCall& c) {
         kv,
         live,
         c.window,
-        entry ? "Helion" : "MLX");
+        choice.c_str());
   }
-  return entry;
+  return match;
 }
 
-// Installs the hooks from MG_HELION_ATTN, if set. Throws on a malformed index.
-inline void install_from_env() {
-  const char* index_path = std::getenv("MG_HELION_ATTN");
-  if (!index_path || !*index_path) {
-    return;
+// Runs an entry's kernels on a call over `rows` rows: the call's, then zero
+// rows up to `rows` (the T-ladder), whose outputs are dropped.
+inline mx::array attend(const Entry& entry, const AttentionCall& c, int rows) {
+  const int T = c.q.shape(2), H = c.q.shape(1), D = c.q.shape(3);
+  const int G = c.k.shape(1), S = c.k.shape(2);
+  // Positions per (first position, rows), shared by the layers of a step.
+  // Calls are serialized by the MLX graph lock. Never destroyed: MLX may be
+  // gone at exit.
+  static auto& positions = *new std::map<std::pair<int, int>, mx::array>();
+  if (positions.size() > 256) {
+    positions.clear();
   }
-  const std::string index(index_path);
-  const std::string dir = index.substr(0, index.find_last_of('/') + 1);
-  const auto j = read_json(index);
-  auto table = std::make_shared<Table>();
+  auto pos = positions.find({c.position, rows});
+  if (pos == positions.end()) {
+    pos =
+        positions
+            .emplace(
+                std::make_pair(c.position, rows),
+                mx::arange(c.position, c.position + rows, mx::int64, c.stream))
+            .first;
+  }
+  const auto q = rows == T ? c.q
+                           : mx::pad(
+                                 c.q,
+                                 {{0, 0}, {0, 0}, {0, rows - T}, {0, 0}},
+                                 mx::array(0.0f, c.q.dtype()),
+                                 "constant",
+                                 c.stream);
+  std::array<std::optional<mx::array>, kArgs> arrays{
+      pos->second,
+      mx::reshape(q, {G, H / G * rows, D}, c.stream),
+      mx::reshape(c.k, {G, S, D}, c.stream),
+      mx::reshape(c.v, {G, S, D}, c.stream),
+      std::nullopt,
+      std::nullopt};
+  auto outputs = run(entry.partial, arrays, c.stream);
+  size_t out = entry.out;
+  if (entry.combine) {
+    arrays[kO] = outputs.at(entry.o);
+    arrays[kLse] = outputs.at(entry.lse);
+    outputs = run(*entry.combine, arrays, c.stream);
+    out = entry.combine_out;
+  }
+  const auto result = mx::reshape(outputs.at(out), {1, H, rows, D}, c.stream);
+  return rows == T ? result
+                   : mx::slice(result, {0, 0, 0, 0}, {1, H, T, D}, c.stream);
+}
+
+// Reads an index. Throws on a malformed one.
+inline std::shared_ptr<Index> load_index(const std::string& path) {
+  const std::string dir = path.substr(0, path.find_last_of('/') + 1);
+  const auto j = read_json(path);
+  auto index = std::make_shared<Index>();
   const std::optional<int> index_window = j.contains("window")
       ? std::optional<int>(j.at("window").get<int>())
       : std::nullopt;
@@ -308,6 +421,7 @@ inline void install_from_env() {
         e.value("min_live", 0),
         e.value("max_live", std::numeric_limits<int>::max()),
         e.at("scale").get<double>()};
+    entry.ladder = e.value("ladder", false);
     if (entry.combine) {
       entry.o = output_index(entry.partial, "o");
       entry.lse = output_index(entry.partial, "lse");
@@ -326,10 +440,24 @@ inline void install_from_env() {
         continue;
       }
     }
-    (*table)[key].push_back(std::move(entry));
+    index->table[key].push_back(std::move(entry));
+  }
+  for (const auto& [key, entries] : index->table) {
+    const auto& [kind, rows, H, G, D, S, kv] = key;
+    if (std::any_of(entries.begin(), entries.end(), [](const Entry& e) {
+          return e.ladder;
+        })) {
+      index->rungs[{kind, H, G, D, S, kv}].push_back(rows);
+    }
+  }
+  for (auto& [shape, rows] : index->rungs) {
+    std::sort(rows.begin(), rows.end());
   }
   std::fprintf(
-      stderr, "HELION_ATTN: %zu keys from %s\n", table->size(), index_path);
+      stderr,
+      "HELION_ATTN: %zu keys from %s\n",
+      index->table.size(),
+      path.c_str());
   if (without_window) {
     std::fprintf(
         stderr,
@@ -337,40 +465,27 @@ inline void install_from_env() {
         "and are not used; MLX's attention runs instead. Give the index its "
         "window (Muse Glimmer: \"window\": 2048 at the top level).\n",
         without_window,
-        index_path);
+        path.c_str());
   }
+  return index;
+}
+
+// Installs the hooks from MG_HELION_ATTN, if set. Throws on a malformed index.
+inline void install_from_env() {
+  const char* index_path = std::getenv("MG_HELION_ATTN");
+  if (!index_path || !*index_path) {
+    return;
+  }
+  const auto index = load_index(index_path);
+  const char* ladder = std::getenv("MG_HELION_LADDER");
+  index->ladder = !(ladder && std::string(ladder) == "0");
   set_attention_override(
-      [table](const AttentionCall& c) -> std::optional<mx::array> {
-        const Entry* entry = find_entry(*table, c);
-        if (!entry) {
+      [index](const AttentionCall& c) -> std::optional<mx::array> {
+        const Match match = find_entry(*index, c);
+        if (!match.entry) {
           return std::nullopt;
         }
-        const int T = c.q.shape(2), H = c.q.shape(1), D = c.q.shape(3);
-        const int G = c.k.shape(1), S = c.k.shape(2);
-        // The rows' positions, shared by every layer of one step.
-        static thread_local int last_position = -1, last_rows = -1;
-        static thread_local std::optional<mx::array> positions;
-        if (c.position != last_position || T != last_rows || !positions) {
-          positions =
-              mx::arange(c.position, c.position + T, mx::int64, c.stream);
-          last_position = c.position;
-          last_rows = T;
-        }
-        std::array<std::optional<mx::array>, kArgs> arrays{
-            *positions,
-            mx::reshape(c.q, {G, H / G * T, D}, c.stream),
-            mx::reshape(c.k, {G, S, D}, c.stream),
-            mx::reshape(c.v, {G, S, D}, c.stream),
-            std::nullopt,
-            std::nullopt};
-        const auto partial = run(entry->partial, arrays, c.stream);
-        if (!entry->combine) {
-          return mx::reshape(partial.at(entry->out), {1, H, T, D}, c.stream);
-        }
-        arrays[kO] = partial.at(entry->o);
-        arrays[kLse] = partial.at(entry->lse);
-        const auto out = run(*entry->combine, arrays, c.stream);
-        return mx::reshape(out.at(entry->combine_out), {1, H, T, D}, c.stream);
+        return attend(*match.entry, c, match.rows);
       });
   const char* batched = std::getenv("MG_BATCHED_ATTN");
   if (batched && std::string(batched) == "0") {
@@ -378,7 +493,7 @@ inline void install_from_env() {
     return;
   }
   set_batched_attention_override(
-      [table](const std::vector<AttentionCall>& calls)
+      [index](const std::vector<AttentionCall>& calls)
           -> std::vector<std::optional<mx::array>> {
         std::vector<std::optional<mx::array>> results(calls.size());
         struct Taken {
@@ -398,13 +513,14 @@ inline void install_from_env() {
             *new std::map<std::pair<int, int>, mx::array>();
         for (size_t i = 0; i < calls.size(); ++i) {
           const auto& c = calls[i];
-          // Declined calls run per call (attention_override(), then the
-          // policy).
-          const Entry* entry = find_entry(*table, c);
-          if (!entry) {
+          // Declined calls, and calls on the T-ladder, run per call
+          // (attention_override(), then the policy).
+          const int T = c.q.shape(2), H = c.q.shape(1), D = c.q.shape(3);
+          const Match match = find_entry(*index, c);
+          if (!match.entry || match.rows != T) {
             continue;
           }
-          const int T = c.q.shape(2), H = c.q.shape(1), D = c.q.shape(3);
+          const Entry* entry = match.entry;
           const int G = c.k.shape(1), S = c.k.shape(2);
           if (positions.size() > 256) {
             positions.clear();
