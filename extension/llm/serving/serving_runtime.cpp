@@ -1149,6 +1149,93 @@ struct ServingRuntime::Impl {
     return PrefixLookupStatus::Unavailable;
   }
 
+  // lookup_prefix in two steps, for a new session (see admit()): the clone of
+  // the selected prefix is started in begin_lookup_prefix and awaited in
+  // finish_lookup_prefix.
+  struct PendingLookup {
+    PrefixLookupResult ready = PrefixLookupStatus::Unavailable;
+    std::optional<batching::PrefixCache::PendingFind> find;
+    CheckedSuffix checked;
+  };
+
+  std::function<batching::PrefixCache::MatchDecision(std::size_t)>
+  lookup_selector(const Request& request, PendingLookup& lookup) {
+    return [this, request, &lookup](std::size_t start) {
+      using Decision = batching::PrefixCache::MatchDecision;
+      auto selected = select_reuse_input(request, start, lookup.checked);
+      if (const auto* outcome = std::get_if<Selection>(&selected)) {
+        if (*outcome == Selection::Selected) {
+          return Decision::Use;
+        }
+        if (*outcome == Selection::Unavailable) {
+          return Decision::Skip;
+        }
+      }
+      return Decision::Stop;
+    };
+  }
+
+  std::unique_ptr<PendingLookup> begin_lookup_prefix(const Request& request) {
+    auto lookup = std::make_unique<PendingLookup>();
+    if (request->cancelled.load()) {
+      lookup->ready = PrefixLookupStatus::Cancelled;
+      return lookup;
+    }
+    if (!request->text || !request->text->prompt ||
+        config_.prefix_cache_capacity == 0) {
+      return lookup;
+    }
+#if ET_HAS_EXCEPTIONS
+    try {
+#endif
+      lookup->find = prefix_cache_.begin_find_identity(
+          *request->text->prompt,
+          0,
+          std::numeric_limits<std::size_t>::max(),
+          lookup_selector(request, *lookup));
+#if ET_HAS_EXCEPTIONS
+    } catch (...) {
+      // Cache lookup is optional.
+      lookup->find.reset();
+    }
+#endif
+    return lookup;
+  }
+
+  PrefixLookupResult finish_lookup_prefix(
+      const Request& request,
+      PendingLookup& lookup) {
+    if (!lookup.find) {
+      return std::move(lookup.ready);
+    }
+#if ET_HAS_EXCEPTIONS
+    try {
+#endif
+      auto found = prefix_cache_.finish_find_identity(
+          std::move(*lookup.find),
+          *request->text->prompt,
+          0,
+          std::numeric_limits<std::size_t>::max(),
+          lookup_selector(request, lookup));
+      lookup.find.reset();
+      if (found.stopped) {
+        if (auto* error = std::get_if<ServingError>(&lookup.checked.result)) {
+          return std::move(*error);
+        }
+        return PrefixLookupStatus::Cancelled;
+      }
+      if (found.match) {
+        return PrefixSelection{
+            std::move(*found.match), std::move(lookup.checked.delta)};
+      }
+#if ET_HAS_EXCEPTIONS
+    } catch (...) {
+      // Cache lookup is optional; keep the previously accepted input.
+    }
+#endif
+    return PrefixLookupStatus::Unavailable;
+  }
+
   void collect_capture(const Request& request) {
     // Settle clones on control, outside locks, before releasing the shared row.
 #if ET_HAS_EXCEPTIONS
@@ -1190,7 +1277,24 @@ struct ServingRuntime::Impl {
     capture_lanes_used_.fetch_sub(1);
   }
 
-  void generate(const Request& request) {
+  // One Generate command, in two phases. begin_generate prepares the request
+  // and reserves its session slot; for a new session it starts acquiring one
+  // (a prefix-cache clone or an open) without waiting. finish_generate waits
+  // for that and installs the session. admit() begins a group of commands
+  // before finishing any, so their sessions are served in one engine round
+  // rather than one round each.
+  struct Admission {
+    Request request;
+    std::optional<SessionKey> key; // set once the slot is reserved
+    bool opening = false;
+    std::unique_ptr<PendingLookup> lookup;
+    std::optional<std::future<std::optional<batching::Session>>> open;
+    LifecycleResult preparation_error;
+  };
+
+  Admission begin_generate(const Request& request) {
+    Admission admission{
+        request, std::nullopt, false, nullptr, std::nullopt, {}};
     if (request->text) {
       LifecycleResult error;
 #if ET_HAS_EXCEPTIONS
@@ -1204,7 +1308,7 @@ struct ServingRuntime::Impl {
 #endif
       if (error) {
         request->reject(std::move(error));
-        return;
+        return admission;
       }
     }
     const SessionKey key = request->request.key
@@ -1214,7 +1318,7 @@ struct ServingRuntime::Impl {
     if (lifecycle_ != Lifecycle::Running || request->cancelled.load()) {
       lock.unlock();
       request->reject();
-      return;
+      return admission;
     }
     auto it = sessions_.find(key);
     const bool opening = it == sessions_.end();
@@ -1226,29 +1330,61 @@ struct ServingRuntime::Impl {
           busy ? ErrorCode::SessionBusy : ErrorCode::NotReady,
           busy ? "session already has an active request"
                : "session is unavailable; reset first"});
-      return;
+      return admission;
     }
     if (opening) {
       if (sessions_.size() == config_.max_sessions) {
         lock.unlock();
         request->reject(ServingError{
             ErrorCode::SessionCapacityExceeded, "session limit reached"});
-        return;
+        return admission;
       }
       it = sessions_.try_emplace(key).first;
       it->second.incarnation = next_incarnation_++;
     }
     it->second.active_request = request->id;
     request->completion.incarnation = it->second.incarnation;
-    std::optional<PrefixSelection> prefix;
+    admission.key = key;
+    admission.opening = opening;
+    lock.unlock();
     if (opening) {
-      lock.unlock();
-      std::optional<batching::Session> opened;
-      LifecycleResult preparation_error;
 #if ET_HAS_EXCEPTIONS
       try {
 #endif
-        auto found = lookup_prefix(request);
+        admission.lookup = begin_lookup_prefix(request);
+        const bool cloning = admission.lookup->find &&
+            (admission.lookup->find->clone || admission.lookup->find->stopped);
+        if (!cloning && !request->cancelled.load() &&
+            std::holds_alternative<PrefixLookupStatus>(
+                admission.lookup->ready) &&
+            std::get<PrefixLookupStatus>(admission.lookup->ready) ==
+                PrefixLookupStatus::Unavailable) {
+          admission.open = runner_->open_session_async();
+        }
+#if ET_HAS_EXCEPTIONS
+      } catch (...) {
+        admission.preparation_error =
+            ServingError{ErrorCode::Internal, "session preparation failed"};
+      }
+#endif
+    }
+    return admission;
+  }
+
+  void finish_generate(Admission& admission) {
+    if (!admission.key) {
+      return; // rejected in begin_generate
+    }
+    const Request& request = admission.request;
+    const bool opening = admission.opening;
+    std::optional<PrefixSelection> prefix;
+    std::optional<batching::Session> opened;
+    LifecycleResult preparation_error = std::move(admission.preparation_error);
+    if (opening && !preparation_error) {
+#if ET_HAS_EXCEPTIONS
+      try {
+#endif
+        auto found = finish_lookup_prefix(request, *admission.lookup);
         PrefixLookupStatus outcome = PrefixLookupStatus::Unavailable;
         if (auto* error = std::get_if<ServingError>(&found)) {
           preparation_error = std::move(*error);
@@ -1261,7 +1397,9 @@ struct ServingRuntime::Impl {
         if (!opened && !preparation_error &&
             outcome != PrefixLookupStatus::Cancelled &&
             !request->cancelled.load()) {
-          opened = runner_->open_session_async().get();
+          opened = admission.open ? admission.open->get()
+                                  : runner_->open_session_async().get();
+          admission.open.reset();
         }
 #if ET_HAS_EXCEPTIONS
       } catch (...) {
@@ -1269,7 +1407,29 @@ struct ServingRuntime::Impl {
             ServingError{ErrorCode::Internal, "session preparation failed"};
       }
 #endif
-      lock.lock();
+    }
+    // An open started but not needed still yields a session; drop it here.
+    if (admission.open) {
+#if ET_HAS_EXCEPTIONS
+      try {
+#endif
+        admission.open->get().reset();
+#if ET_HAS_EXCEPTIONS
+      } catch (...) {
+      }
+#endif
+      admission.open.reset();
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    // Other admissions may have inserted slots since begin_generate.
+    auto it = sessions_.find(*admission.key);
+    if (it == sessions_.end()) {
+      lock.unlock();
+      opened.reset();
+      request->reject();
+      return;
+    }
+    if (opening) {
       const bool cancelled =
           lifecycle_ != Lifecycle::Running || request->cancelled.load();
       if (!opened || cancelled || preparation_error) {
@@ -1726,6 +1886,72 @@ struct ServingRuntime::Impl {
     return inbox_.end();
   }
 
+  // Runs a runnable Generate command together with the Generate commands
+  // that would run right after it, for distinct keys: begins them all, then
+  // finishes them in order (see begin_generate). The group ends at the first
+  // other command that would run next, so commands keep their order within a
+  // key and across keys.
+  void admit(Command first) {
+    constexpr std::size_t kMaxGroup = 64;
+    std::vector<Command> group;
+    group.push_back(std::move(first));
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto keyed = [&](const std::string& key) {
+        return !key.empty() &&
+            std::any_of(group.begin(), group.end(), [&](const Command& c) {
+              return c.key == key;
+            });
+      };
+      for (auto it = inbox_.begin();
+           it != inbox_.end() && group.size() < kMaxGroup;) {
+        // The next command for a key in the group would run right after that
+        // key's command: the group ends there.
+        if (keyed(it->key)) {
+          break;
+        }
+        // Not runnable now (see runnable_command()): later commands may pass.
+        const bool waiting = (!it->key.empty() &&
+                              std::any_of(
+                                  inbox_.begin(),
+                                  it,
+                                  [&](const Command& earlier) {
+                                    return earlier.key == it->key;
+                                  })) ||
+            (it->processed && fence_pending(*it));
+        if (waiting) {
+          ++it;
+          continue;
+        }
+        if (it->processed || it->operation != Operation::Generate) {
+          break;
+        }
+        group.push_back(std::move(*it));
+        it = inbox_.erase(it);
+      }
+    }
+    std::vector<Admission> admissions;
+    admissions.reserve(group.size());
+    for (auto& command : group) {
+      admissions.push_back(begin_generate(command.request));
+    }
+    for (std::size_t i = 0; i < group.size(); ++i) {
+      finish_generate(admissions[i]);
+      schedule(group[i].request);
+      group[i].processed = true;
+    }
+    for (auto& command : group) {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        --outstanding_;
+      }
+      complete(
+          std::move(command.completion),
+          std::move(command.result),
+          command.existed);
+    }
+  }
+
   void run() {
     for (;;) {
       Command command;
@@ -1771,16 +1997,15 @@ struct ServingRuntime::Impl {
         finalize(finalizer);
         continue;
       }
+      if (!command.processed && command.operation == Operation::Generate) {
+        admit(std::move(command));
+        continue;
+      }
       if (!command.processed) {
-        if (command.operation == Operation::Generate) {
-          generate(command.request);
-          schedule(command.request);
-        } else {
-          if (is_fence(command)) {
-            cancel_predecessors(command);
-          }
-          command.result = process(command);
+        if (is_fence(command)) {
+          cancel_predecessors(command);
         }
+        command.result = process(command);
         command.processed = true;
       }
       {

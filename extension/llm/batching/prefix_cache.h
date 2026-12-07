@@ -408,29 +408,7 @@ class ET_EXPERIMENTAL PrefixCache {
 #if ET_HAS_EXCEPTIONS
     try {
 #endif
-      struct Candidate {
-        std::list<Entry>::iterator entry;
-        std::size_t matched;
-        std::size_t rank;
-      };
-      std::vector<Candidate> candidates;
-      candidates.reserve(entries_.size());
-      std::size_t rank = 0;
-      for (auto it = entries_.begin(); it != entries_.end(); ++it, ++rank) {
-        const auto matched =
-            std::min(common_prefix(it->tokens, request), request.size() - 1);
-        if (matched > longer_than && matched <= at_most) {
-          candidates.push_back(Candidate{it, matched, rank});
-        }
-      }
-      std::sort(
-          candidates.begin(),
-          candidates.end(),
-          [](const auto& a, const auto& b) {
-            return a.matched != b.matched ? a.matched > b.matched
-                                          : a.rank < b.rank;
-          });
-      for (const auto& candidate : candidates) {
+      for (const auto& candidate : candidates_(request, longer_than, at_most)) {
         if (select) {
           const auto decision = select(candidate.matched);
           if (decision == MatchDecision::Stop) {
@@ -449,6 +427,108 @@ class ET_EXPERIMENTAL PrefixCache {
         }
         return {PrefixMatch{
             std::move(*session), candidate.matched, candidate.entry->id}};
+      }
+#if ET_HAS_EXCEPTIONS
+    } catch (const std::bad_alloc&) {
+      return {};
+    }
+#endif
+    return {};
+  }
+
+  // find_identity in two steps, so that the clones of several lookups are
+  // served in one engine round: begin_find_identity selects like find_identity
+  // and starts the clone of the first usable candidate without waiting;
+  // finish_find_identity waits for it and, if the clone is refused, continues
+  // with the candidates after it, as find_identity would. Pass both the same
+  // request, bounds and selector.
+  struct PendingFind {
+    std::optional<std::future<std::optional<Session>>> clone;
+    std::size_t matched = 0;
+    std::uint64_t entry_id = 0;
+    bool stopped = false;
+  };
+  PendingFind begin_find_identity(
+      const PrefixIdentity& request,
+      std::size_t longer_than = 0,
+      std::size_t at_most = std::numeric_limits<std::size_t>::max(),
+      const std::function<MatchDecision(std::size_t)>& select = {}) {
+    PendingFind pending;
+    if (request.size() < 2 || entries_.empty()) {
+      return pending;
+    }
+#if ET_HAS_EXCEPTIONS
+    try {
+#endif
+      for (const auto& candidate : candidates_(request, longer_than, at_most)) {
+        if (select) {
+          const auto decision = select(candidate.matched);
+          if (decision == MatchDecision::Stop) {
+            pending.stopped = true;
+            return pending;
+          }
+          if (decision == MatchDecision::Skip) {
+            continue;
+          }
+        }
+        pending.clone = candidate.entry->snapshot.clone_async(
+            static_cast<Position>(candidate.matched));
+        pending.matched = candidate.matched;
+        pending.entry_id = candidate.entry->id;
+        return pending;
+      }
+#if ET_HAS_EXCEPTIONS
+    } catch (const std::bad_alloc&) {
+      return PendingFind{};
+    }
+#endif
+    return pending;
+  }
+  FindResult finish_find_identity(
+      PendingFind pending,
+      const PrefixIdentity& request,
+      std::size_t longer_than = 0,
+      std::size_t at_most = std::numeric_limits<std::size_t>::max(),
+      const std::function<MatchDecision(std::size_t)>& select = {}) {
+    if (pending.stopped) {
+      return {std::nullopt, true};
+    }
+    if (!pending.clone) {
+      return {};
+    }
+    auto session = pending.clone->get();
+    if (session) {
+      return {
+          PrefixMatch{std::move(*session), pending.matched, pending.entry_id}};
+    }
+    // Refused: continue with the candidates after it, as find_identity would.
+#if ET_HAS_EXCEPTIONS
+    try {
+#endif
+      auto candidates = candidates_(request, longer_than, at_most);
+      auto next = std::find_if(
+          candidates.begin(), candidates.end(), [&](const Candidate& c) {
+            return c.entry->id == pending.entry_id &&
+                c.matched == pending.matched;
+          });
+      next = next == candidates.end() ? candidates.begin() : std::next(next);
+      for (; next != candidates.end(); ++next) {
+        if (select) {
+          const auto decision = select(next->matched);
+          if (decision == MatchDecision::Stop) {
+            return {std::nullopt, true};
+          }
+          if (decision == MatchDecision::Skip) {
+            continue;
+          }
+        }
+        auto clone = next->entry->snapshot
+                         .clone_async(static_cast<Position>(next->matched))
+                         .get();
+        if (clone) {
+          return {
+              PrefixMatch{std::move(*clone), next->matched, next->entry->id}};
+        }
       }
 #if ET_HAS_EXCEPTIONS
     } catch (const std::bad_alloc&) {
@@ -500,6 +580,36 @@ class ET_EXPERIMENTAL PrefixCache {
     CheckpointMetadata metadata;
     std::uint64_t id;
   };
+
+  struct Candidate {
+    std::list<Entry>::iterator entry;
+    std::size_t matched;
+    std::size_t rank;
+  };
+
+  // Entries matching in (longer_than, at_most], longest first, then most
+  // recent.
+  std::vector<Candidate> candidates_(
+      const PrefixIdentity& request,
+      std::size_t longer_than,
+      std::size_t at_most) {
+    std::vector<Candidate> candidates;
+    candidates.reserve(entries_.size());
+    std::size_t rank = 0;
+    for (auto it = entries_.begin(); it != entries_.end(); ++it, ++rank) {
+      const auto matched =
+          std::min(common_prefix(it->tokens, request), request.size() - 1);
+      if (matched > longer_than && matched <= at_most) {
+        candidates.push_back(Candidate{it, matched, rank});
+      }
+    }
+    std::sort(
+        candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+          return a.matched != b.matched ? a.matched > b.matched
+                                        : a.rank < b.rank;
+        });
+    return candidates;
+  }
 
   const std::size_t max_entries_;
   RetentionPolicy retention_policy_;

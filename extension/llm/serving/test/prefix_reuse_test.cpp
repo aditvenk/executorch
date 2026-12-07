@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -164,6 +165,7 @@ class Executor : public batching::testing::FakeExecutor {
     std::optional<batching::SamplingParams> sampling;
     std::optional<std::uint64_t> seed;
     batching::Input original;
+    std::size_t batch = 0;
   };
   Gate executing;
   Gate cloning;
@@ -181,6 +183,8 @@ class Executor : public batching::testing::FakeExecutor {
   mutable std::map<std::size_t, int> acceptance_calls;
   mutable std::size_t full_accepts = 0;
   std::size_t burst = 1;
+  // Per-batch time, standing in for a real forward.
+  std::atomic<int> execute_ms{0};
 
   bool accepts(const batching::PreparedInput& input) const override {
     if (input.kind() == &TestPreparedInput::tag) {
@@ -256,6 +260,9 @@ class Executor : public batching::testing::FakeExecutor {
   bool execute(const batching::BatchInput& batch, batching::BatchOutput& output)
       override {
     executing.enter();
+    if (const int ms = execute_ms.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
     bool decode = false;
     {
       std::lock_guard<std::mutex> lock(data_mutex_);
@@ -278,6 +285,7 @@ class Executor : public batching::testing::FakeExecutor {
       return false;
     }
     std::lock_guard<std::mutex> lock(data_mutex_);
+    const std::size_t batch_index = executed_++;
     for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
       const auto& input = batch.inputs[i];
       const auto begin =
@@ -297,7 +305,8 @@ class Executor : public batching::testing::FakeExecutor {
           std::move(fed),
           sampling_params(input.sid),
           sampling_seed(input.sid),
-          input});
+          input,
+          batch_index});
       advanced_[input.sid] = advanced_[input.sid] || produced_[input.sid] != 0;
       if (output.outputs[i]) {
         auto& tokens = output.outputs[i]->tokens;
@@ -336,6 +345,7 @@ class Executor : public batching::testing::FakeExecutor {
   std::map<SessionId, bool> advanced_;
   std::vector<Clone> clones_;
   std::vector<Feed> feeds_;
+  std::size_t executed_ = 0;
 };
 
 struct Events {
@@ -1647,6 +1657,108 @@ INSTANTIATE_TEST_SUITE_P(
     NewAndZeroAndShortPrefixReplacement,
     SnapshotSearchTest,
     ::testing::Values(0, 1, 2, 3, 4, 5));
+
+// New sessions that arrive together get their prefix clones in one engine
+// round and prefill their suffixes in one forward, instead of one round each.
+// A key's commands keep their order: a Close between two requests for one key
+// still separates them.
+TEST_F(PrefixReuseTest, BurstOfNewSessionsIsAdmittedInOneForward) {
+  constexpr int kBurst = 6;
+  config.max_sessions = 10;
+  config.max_requests = 12;
+  config.prefix_cache_capacity = 2;
+  start(true, batching::DecodeFirstScheduler::create(64, 16, 48));
+  submit(output(), {1, 2, 3, 4, 5, 6, 7, 8, 9}, std::nullopt).wait();
+  ASSERT_EQ(executor.clones().size(), 1u);
+
+  // Keep the engine busy, as a decoding stream does, and park it in a forward
+  // while a lifecycle command holds the control thread and the burst queues.
+  executor.execute_ms = 20;
+  auto occupier = output();
+  auto busy = submit(occupier, {40, 41, 42}, std::nullopt, 12);
+  executor.executing.hold();
+  ASSERT_TRUE(executor.executing.wait());
+  auto opened = runtime->open_session_async("blocker");
+  std::vector<RequestHandle> burst;
+  std::vector<std::shared_ptr<Events>> results;
+  for (int i = 0; i < kBurst; ++i) {
+    results.push_back(output());
+    burst.push_back(submit(
+        results.back(),
+        {1, 2, 3, 4, 5, 6, 7, 8, static_cast<Token>(10 + i)},
+        std::nullopt));
+  }
+  auto first = output();
+  auto before_close = submit(first, {1, 2, 3, 4, 5, 6, 7, 8, 20}, "k");
+  auto closed = runtime->close_session_async("k");
+  auto second = output();
+  auto after_close = submit(second, {1, 2, 3, 4, 5, 6, 7, 8, 21}, "k");
+  executor.executing.release();
+
+  EXPECT_FALSE(opened.get());
+  for (auto& handle : burst) {
+    handle.wait();
+  }
+  before_close.wait();
+  EXPECT_FALSE(closed.get());
+  after_close.wait();
+  busy.wait();
+  std::set<std::size_t> forwards;
+  for (int i = 0; i < kBurst; ++i) {
+    ASSERT_TRUE(results[i]->terminal);
+    EXPECT_FALSE(results[i]->terminal->error);
+    EXPECT_EQ(results[i]->terminal->stats.reused_prompt_tokens, 8u);
+  }
+  for (const auto& feed : executor.feeds()) {
+    if (feed.position == 8 && feed.tokens.size() == 1 && feed.tokens[0] >= 10 &&
+        feed.tokens[0] < 10 + kBurst) {
+      forwards.insert(feed.batch);
+    }
+  }
+  // One forward unless an engine step begins while the burst is scheduled
+  // (each forward takes 20 ms here; scheduling the burst takes microseconds).
+  EXPECT_LE(forwards.size(), 2u)
+      << "burst suffixes ran in " << forwards.size() << " forwards";
+  // The request after the Close ran on its own fresh session.
+  ASSERT_TRUE(second->terminal);
+  EXPECT_FALSE(second->terminal->error);
+}
+
+// A group of Generates ends at the first other runnable command: a Close
+// queued between two Generates for other keys frees its session before the
+// second Generate needs one.
+TEST_F(PrefixReuseTest, AdmissionKeepsCommandOrderAcrossKeys) {
+  config.max_sessions = 4;
+  config.max_requests = 8;
+  start(true, batching::DecodeFirstScheduler::create(64, 16, 48));
+  submit(output(), {1, 2, 3}, "b").wait();
+  submit(output(), {4, 5, 6}, "x").wait();
+
+  // Park the control thread in an Open while the engine is held in a forward,
+  // so the next three commands queue together. Sessions: b, x, the occupier's
+  // and the blocker's, all four.
+  executor.execute_ms = 20;
+  auto busy = submit(output(), {40, 41, 42}, std::nullopt, 12);
+  executor.executing.hold();
+  ASSERT_TRUE(executor.executing.wait());
+  auto opened = runtime->open_session_async("blocker");
+  auto existing = output();
+  auto first = submit(existing, {7, 8, 9}, "x");
+  auto closed = runtime->close_session_async("b");
+  auto fresh = output();
+  auto second = submit(fresh, {10, 11, 12}, "c");
+  executor.executing.release();
+
+  EXPECT_FALSE(opened.get());
+  first.wait();
+  EXPECT_FALSE(closed.get());
+  second.wait();
+  busy.wait();
+  ASSERT_TRUE(existing->terminal);
+  EXPECT_FALSE(existing->terminal->error);
+  ASSERT_TRUE(fresh->terminal);
+  EXPECT_FALSE(fresh->terminal->error) << fresh->terminal->error->message;
+}
 
 TEST_F(PrefixReuseTest, RefusedPreferredCloneReselectsTheShorterSuffix) {
   use_mixed_preparer();
