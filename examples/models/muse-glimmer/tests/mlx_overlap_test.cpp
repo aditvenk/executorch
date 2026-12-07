@@ -18,8 +18,20 @@
 //       with GPU steps. Tokens and backend positions must match after every
 //       batch. Run it with MG_SUBMIT_INTERVAL=0 and with the default to compare
 //       graph submission off and on: the printed stock tokens must match.
+//       With a fourth prompt (>= 1,800 tokens), N = 1, 2, 4, 8, 16 concurrent
+//       streams of different lengths prefill and decode together, with and
+//       without the batched attention override (MG_HELION_ATTN set), and with
+//       the override declining every other call (those run per call): tokens
+//       must match the stock path with per-call attention.
+//   muse_glimmer_mlx_overlap_test --batched-hook
+//       With MG_HELION_ATTN set: the batched Helion attention hook against the
+//       per-call hook on synthetic decode calls (N = 1..16, full and sliding,
+//       live 2K/8K/32K, a wrapped ring, declined calls among taken ones).
+//       Outputs must be bitwise equal.
 
+#include <executorch/backends/mlx/runtime/MLXAttentionOverride.h>
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
+#include <executorch/examples/models/muse-glimmer/runtime/helion_attention.h>
 #include <executorch/examples/models/muse-glimmer/runtime/mlx_executor.h>
 #include <executorch/examples/models/muse-glimmer/runtime/mlx_greedy.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
@@ -31,6 +43,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -38,6 +51,7 @@
 namespace llm = executorch::extension::llm;
 namespace batching = executorch::extension::llm::batching;
 namespace mx = ::mlx::core;
+namespace seq = executorch::backends::mlx::sequence;
 
 namespace {
 
@@ -338,14 +352,256 @@ void compare(const Record& stock, const Record& other, const char* name) {
 
 } // namespace
 
+// Bitwise per-call vs batched Helion attention on synthetic decode calls.
+void test_batched_hook() {
+  llm::helion_attention::install_from_env();
+  const auto single = seq::attention_override();
+  const auto batched = seq::batched_attention_override();
+  if (!single || !batched) {
+    CHECK(false, "batched hook: MG_HELION_ATTN hooks not installed");
+    return;
+  }
+  using Kind = seq::AttentionCall::Kind;
+  struct Case {
+    Kind kind;
+    int slots, position;
+    mx::Dtype kv;
+  };
+  // live = position + 1. Two have no entry: 3000 slots (not a buffer size the
+  // cache uses) and float16 K/V; the index must cover every other one.
+  const std::vector<Case> pool{
+      {Kind::Full, 2048, 2047, mx::bfloat16},
+      {Kind::SWA, 2559, 2000, mx::bfloat16},
+      {Kind::Full, 8192, 8191, mx::bfloat16},
+      {Kind::SWA, 2559, 7000, mx::bfloat16},
+      {Kind::Full, 3000, 2500, mx::bfloat16},
+      {Kind::Full, 32768, 32767, mx::bfloat16},
+      {Kind::SWA, 2559, 33000, mx::bfloat16},
+      {Kind::Full, 8192, 5000, mx::bfloat16},
+      {Kind::Full, 2048, 1000, mx::float16},
+      {Kind::Full, 32768, 20000, mx::bfloat16},
+      {Kind::Full, 2048, 1500, mx::bfloat16},
+  };
+  const int H = 32, G = 2, D = 128;
+  const float scale = 0.34206289052963257f;
+  const auto s = mx::default_stream(mx::Device::gpu);
+  mx::random::seed(11);
+  int compared = 0, declined = 0;
+  std::vector<int> taken(pool.size());
+  for (const int n : {1, 2, 4, 8, 16}) {
+    const auto packed = mx::astype(
+        mx::random::normal({1, H, n, D}, mx::float32, std::nullopt, s),
+        mx::bfloat16,
+        s);
+    std::vector<mx::array> qs, ks, vs;
+    std::vector<seq::AttentionCall> calls;
+    for (int i = 0; i < n; ++i) {
+      const auto& c = pool[(i * 3 + n) % pool.size()];
+      qs.push_back(mx::slice(packed, {0, 0, i, 0}, {1, H, i + 1, D}, s));
+      ks.push_back(mx::astype(
+          mx::random::normal({1, G, c.slots, D}, mx::float32, std::nullopt, s),
+          c.kv,
+          s));
+      vs.push_back(mx::astype(
+          mx::random::normal({1, G, c.slots, D}, mx::float32, std::nullopt, s),
+          c.kv,
+          s));
+    }
+    mx::eval(qs);
+    mx::eval(ks);
+    mx::eval(vs);
+    for (int i = 0; i < n; ++i) {
+      const auto& c = pool[(i * 3 + n) % pool.size()];
+      calls.push_back(
+          {c.kind,
+           qs[i],
+           ks[i],
+           vs[i],
+           c.position,
+           c.kind == Kind::SWA ? 2048 : 0,
+           scale,
+           s});
+    }
+    std::vector<std::optional<mx::array>> per_call;
+    for (const auto& call : calls) {
+      per_call.push_back((*single)(call));
+    }
+    auto together = (*batched)(calls);
+    CHECK(together.size() == calls.size(), "batched hook: result count");
+    std::vector<mx::array> all;
+    for (size_t i = 0; i < calls.size() && i < together.size(); ++i) {
+      CHECK(
+          per_call[i].has_value() == together[i].has_value(),
+          "batched hook: n=%d call %zu taken by one path only",
+          n,
+          i);
+      if (per_call[i] && together[i]) {
+        all.push_back(*per_call[i]);
+        all.push_back(*together[i]);
+      }
+    }
+    mx::eval(all);
+    for (size_t i = 0; i < calls.size() && i < together.size(); ++i) {
+      if (!per_call[i] || !together[i]) {
+        ++declined;
+        continue;
+      }
+      const auto a = mx::view(*per_call[i], mx::uint16, s);
+      const auto b = mx::view(*together[i], mx::uint16, s);
+      const bool same = mx::array_equal(a, b, false, s).item<bool>();
+      CHECK(
+          same,
+          "batched hook: n=%d call %zu differs from the per-call output",
+          n,
+          i);
+      ++compared;
+      ++taken[(i * 3 + n) % pool.size()];
+    }
+  }
+  for (size_t i = 0; i < pool.size(); ++i) {
+    const bool covered = pool[i].slots != 3000 && pool[i].kv != mx::float16;
+    CHECK(
+        (taken[i] > 0) == covered,
+        "batched hook: case %zu (slots %d, live %d) %s",
+        i,
+        pool[i].slots,
+        pool[i].position + 1,
+        covered ? "never taken: the index must cover it" : "taken");
+  }
+  std::printf(
+      "batched hook: %d calls bitwise compared, %d declined by both, %d failures\n",
+      compared,
+      declined,
+      failures);
+}
+
+// n concurrent streams of different lengths: each prefills alone, then they
+// decode together, a few steps only every other stream, then all again.
+Record run_streams(
+    llm::MuseGlimmerMLXExecutor& executor,
+    const std::vector<batching::Token>& text,
+    int n,
+    bool gpu,
+    bool batched,
+    const std::shared_ptr<const seq::BatchedAttentionOverride>& hook,
+    bool decline_odd = false) {
+  executor.configure_gpu_steps(gpu);
+  seq::set_batched_attention_override(
+      batched && hook ? *hook : seq::BatchedAttentionOverride());
+  if (batched && hook && decline_odd) {
+    // Declined calls run per call, after every row's staged write.
+    seq::set_batched_attention_override(
+        [hook](const std::vector<seq::AttentionCall>& calls) {
+          auto results = (*hook)(calls);
+          for (size_t i = 1; i < results.size(); i += 2) {
+            results[i].reset();
+          }
+          return results;
+        });
+  }
+  Record record;
+  std::vector<batching::SessionId> sids;
+  std::vector<uint64_t> last(n);
+  std::vector<int> pos(n);
+  batching::SamplingParams greedy;
+  const size_t width = executor.preferred_batch_tokens();
+  auto run = [&](std::vector<batching::Input> inputs) {
+    batching::BatchInput batch{std::move(inputs)};
+    batching::BatchOutput out;
+    CHECK(
+        executor.execute(batch, out),
+        "streams: batch %zu failed",
+        record.tokens.size());
+    std::vector<uint64_t> tokens;
+    for (size_t i = 0; i < batch.inputs.size(); ++i) {
+      if (out.outputs[i]) {
+        tokens.push_back(out.outputs[i]->tokens.front());
+      }
+    }
+    record.tokens.push_back(tokens);
+    return tokens;
+  };
+  for (int i = 0; i < n; ++i) {
+    const auto sid = *executor.open_session();
+    executor.set_sampling(sid, greedy, i + 1);
+    sids.push_back(sid);
+    const size_t length = 200 + 97 * static_cast<size_t>(i);
+    auto prompt = std::make_shared<const std::vector<batching::Token>>(
+        text.begin(), text.begin() + length);
+    for (size_t at = 0; at < length; at += width) {
+      const size_t count = std::min(width, length - at);
+      const auto t =
+          run({prefill_input(sid, prompt, at, count, at + count == length)});
+      if (at + count == length) {
+        last[i] = t[0];
+      }
+    }
+    pos[i] = static_cast<int>(length);
+  }
+  auto decode = [&](const std::vector<int>& which) {
+    std::vector<batching::Input> inputs;
+    for (const int i : which) {
+      inputs.push_back(decode_input(sids[i], last[i], pos[i]));
+    }
+    const auto t = run(std::move(inputs));
+    for (size_t k = 0; k < which.size() && k < t.size(); ++k) {
+      last[which[k]] = t[k];
+      ++pos[which[k]];
+    }
+  };
+  std::vector<int> every(n), alternate;
+  for (int i = 0; i < n; ++i) {
+    every[i] = i;
+    if (i % 2 == 0) {
+      alternate.push_back(i);
+    }
+  }
+  for (int step = 0; step < 10; ++step) {
+    decode(every);
+  }
+  for (int step = 0; step < 3; ++step) {
+    decode(alternate);
+  }
+  for (int step = 0; step < 3; ++step) {
+    decode(every);
+  }
+  for (const auto sid : sids) {
+    executor.close_session(sid);
+  }
+  seq::set_batched_attention_override(
+      hook ? *hook : seq::BatchedAttentionOverride());
+  return record;
+}
+
+void compare_tokens(const Record& base, const Record& other, const char* name) {
+  int mismatched = 0;
+  CHECK(base.tokens.size() == other.tokens.size(), "%s: batch count", name);
+  for (size_t i = 0; i < base.tokens.size() && i < other.tokens.size(); ++i) {
+    if (base.tokens[i] != other.tokens[i]) {
+      ++mismatched;
+      CHECK(false, "%s: batch %zu tokens differ", name, i);
+    }
+  }
+  std::printf(
+      "%s: %zu batches, %d with different tokens\n",
+      name,
+      base.tokens.size(),
+      mismatched);
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string(argv[1]) == "--batched-hook") {
+    test_batched_hook();
+    std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures == 0 ? 0 : 1;
+  }
   test_greedy();
   if (argc < 4) {
     return failures == 0 ? 0 : 1;
   }
   llm::MuseGlimmerBackendConfig config;
   config.model_path = argv[1];
-  config.max_sessions = 2;
+  config.max_sessions = 16;
   config.max_session_tokens = 16384;
   auto created = llm::create_muse_glimmer_backend(config);
   if (!created.ok() || !created->executor->initialize()) {
@@ -365,6 +621,40 @@ int main(int argc, char** argv) {
   const auto stock2 = run_script(*executor, prompt_a, prompt_b, false);
   compare(stock, stock2, "stock again");
   compare(stock, gpu, "gpu steps");
+  if (argc >= 5) {
+    const auto text = read_tokens(argv[4]);
+    if (text.size() < 1800) {
+      std::fprintf(stderr, "%s: need at least 1800 tokens\n", argv[4]);
+      return 2;
+    }
+    const auto hook = seq::batched_attention_override();
+    if (!hook) {
+      std::fprintf(
+          stderr,
+          "streams: no batched attention override (set MG_HELION_ATTN)\n");
+    }
+    for (const int n : {1, 2, 4, 8, 16}) {
+      const auto base = run_streams(*executor, text, n, false, false, hook);
+      const auto a = run_streams(*executor, text, n, true, false, hook);
+      const std::string tag = "streams n=" + std::to_string(n);
+      compare_tokens(base, a, (tag + " gpu steps").c_str());
+      if (hook) {
+        const auto c = run_streams(*executor, text, n, true, true, hook);
+        const auto c_stock = run_streams(*executor, text, n, false, true, hook);
+        const auto c_mixed =
+            run_streams(*executor, text, n, true, true, hook, true);
+        compare_tokens(
+            base, c, (tag + " gpu steps + batched attention").c_str());
+        compare_tokens(
+            base, c_stock, (tag + " stock path + batched attention").c_str());
+        compare_tokens(
+            base,
+            c_mixed,
+            (tag + " gpu steps + batched attention, every other call declined")
+                .c_str());
+      }
+    }
+  }
   std::printf("tokens of the stock run:");
   for (const auto& t : stock.tokens) {
     for (auto v : t) {

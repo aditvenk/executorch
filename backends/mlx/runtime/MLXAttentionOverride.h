@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <mlx/array.h>
 #include <mlx/utils.h>
@@ -73,6 +74,33 @@ inline std::shared_ptr<const AttentionOverride> attention_override() {
 // Installs (or, with an empty function, removes) the override.
 inline void set_attention_override(AttentionOverride hook) {
   detail::attention_override_slot().set(std::move(hook));
+}
+
+// Batched form, for one layer's single-token decode calls (T = 1) of a step,
+// each call's storage already updated: one result per call, the output or
+// nullopt to run that call per call (attention_override(), then the policy's
+// attention). Outputs must equal the per-call path's. Unset: every call runs
+// per call.
+using BatchedAttentionOverride =
+    std::function<std::vector<std::optional<::mlx::core::array>>(
+        const std::vector<AttentionCall>&)>;
+
+namespace detail {
+inline PublishedCallback<BatchedAttentionOverride>&
+batched_attention_override_slot() {
+  static PublishedCallback<BatchedAttentionOverride> slot;
+  return slot;
+}
+} // namespace detail
+
+// The installed batched override, or null.
+inline std::shared_ptr<const BatchedAttentionOverride>
+batched_attention_override() {
+  return detail::batched_attention_override_slot().get();
+}
+// Installs (or, with an empty function, removes) the batched override.
+inline void set_batched_attention_override(BatchedAttentionOverride hook) {
+  detail::batched_attention_override_slot().set(std::move(hook));
 }
 
 } // namespace executorch::backends::mlx::sequence

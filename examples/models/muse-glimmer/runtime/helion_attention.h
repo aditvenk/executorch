@@ -28,11 +28,18 @@
 // Flat storage grows its buffer as the sequence does, so an index holds an
 // entry per buffer size S; a call whose S has none runs MLX's attention. When
 // several entries match, the last one wins.
+//
+// The batched hook takes one layer's decode calls of a step together: every
+// partial after every call's K/V write, q copy and positions, then every
+// combine after every partial, so the partials (and the combines) are encoded
+// together and run concurrently. Same kernels on the same inputs as the
+// per-call hook. MG_BATCHED_ATTN=0 leaves it out.
 
 #include <executorch/backends/mlx/runtime/MLXAttentionOverride.h>
 
 #include <mlx/fast.h>
 #include <mlx/ops.h>
+#include <mlx/transforms.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -58,6 +65,7 @@ namespace mx = ::mlx::core;
 
 using ::executorch::backends::mlx::sequence::AttentionCall;
 using ::executorch::backends::mlx::sequence::set_attention_override;
+using ::executorch::backends::mlx::sequence::set_batched_attention_override;
 
 // A call's arrays, in the order a spec's inputs name them.
 enum Arg { kPos, kQ, kK, kV, kO, kLse, kArgs };
@@ -264,7 +272,7 @@ inline const Entry* find_entry(const Table& table, const AttentionCall& c) {
   return entry;
 }
 
-// Installs the hook from MG_HELION_ATTN, if set. Throws on a malformed index.
+// Installs the hooks from MG_HELION_ATTN, if set. Throws on a malformed index.
 inline void install_from_env() {
   const char* index_path = std::getenv("MG_HELION_ATTN");
   if (!index_path || !*index_path) {
@@ -363,6 +371,112 @@ inline void install_from_env() {
         arrays[kLse] = partial.at(entry->lse);
         const auto out = run(*entry->combine, arrays, c.stream);
         return mx::reshape(out.at(entry->combine_out), {1, H, T, D}, c.stream);
+      });
+  const char* batched = std::getenv("MG_BATCHED_ATTN");
+  if (batched && std::string(batched) == "0") {
+    set_batched_attention_override(nullptr);
+    return;
+  }
+  set_batched_attention_override(
+      [table](const std::vector<AttentionCall>& calls)
+          -> std::vector<std::optional<mx::array>> {
+        std::vector<std::optional<mx::array>> results(calls.size());
+        struct Taken {
+          size_t index;
+          const Entry* entry;
+          std::array<std::optional<mx::array>, kArgs> arrays;
+        };
+        std::vector<Taken> taken;
+        taken.reserve(calls.size());
+        // Every taken call's q copy, K/V and positions.
+        std::vector<mx::array> staged;
+        staged.reserve(4 * calls.size());
+        // Positions per (first position, rows), shared by the layers of a
+        // step. Calls are serialized by the MLX graph lock, so it needs no
+        // lock of its own. Never destroyed: MLX may be gone at exit.
+        static auto& positions =
+            *new std::map<std::pair<int, int>, mx::array>();
+        for (size_t i = 0; i < calls.size(); ++i) {
+          const auto& c = calls[i];
+          // Declined calls run per call (attention_override(), then the
+          // policy).
+          const Entry* entry = find_entry(*table, c);
+          if (!entry) {
+            continue;
+          }
+          const int T = c.q.shape(2), H = c.q.shape(1), D = c.q.shape(3);
+          const int G = c.k.shape(1), S = c.k.shape(2);
+          if (positions.size() > 256) {
+            positions.clear();
+          }
+          auto pos = positions.find({c.position, T});
+          if (pos == positions.end()) {
+            pos = positions
+                      .emplace(
+                          std::make_pair(c.position, T),
+                          mx::arange(
+                              c.position, c.position + T, mx::int64, c.stream))
+                      .first;
+          }
+          // q is a strided token slice: copy it here, as a graph node, rather
+          // than inside the partial, so the copy goes with the writes.
+          Taken t{
+              i,
+              entry,
+              {pos->second,
+               mx::contiguous(
+                   mx::reshape(c.q, {G, H / G * T, D}, c.stream),
+                   false,
+                   c.stream),
+               mx::reshape(c.k, {G, S, D}, c.stream),
+               mx::reshape(c.v, {G, S, D}, c.stream),
+               std::nullopt,
+               std::nullopt}};
+          for (const Arg a : {kQ, kK, kV, kPos}) {
+            staged.push_back(*t.arrays[a]);
+          }
+          taken.push_back(std::move(t));
+        }
+        if (taken.empty()) {
+          return results;
+        }
+        std::vector<std::vector<mx::array>> partials;
+        std::vector<mx::array> partial_outputs;
+        partials.reserve(taken.size());
+        for (auto& t : taken) {
+          const auto inputs = mx::depends(
+              {*t.arrays[kQ], *t.arrays[kK], *t.arrays[kV], *t.arrays[kPos]},
+              staged);
+          t.arrays[kQ] = inputs[0];
+          t.arrays[kK] = inputs[1];
+          t.arrays[kV] = inputs[2];
+          t.arrays[kPos] = inputs[3];
+          partials.push_back(
+              run(t.entry->partial, t.arrays, calls[t.index].stream));
+          partial_outputs.insert(
+              partial_outputs.end(),
+              partials.back().begin(),
+              partials.back().end());
+        }
+        for (size_t k = 0; k < taken.size(); ++k) {
+          auto& t = taken[k];
+          const auto& c = calls[t.index];
+          const mx::Shape shape{1, c.q.shape(1), c.q.shape(2), c.q.shape(3)};
+          if (!t.entry->combine) {
+            results[t.index] =
+                mx::reshape(partials[k].at(t.entry->out), shape, c.stream);
+            continue;
+          }
+          const auto inputs = mx::depends(
+              {partials[k].at(t.entry->o), partials[k].at(t.entry->lse)},
+              partial_outputs);
+          t.arrays[kO] = inputs[0];
+          t.arrays[kLse] = inputs[1];
+          const auto out = run(*t.entry->combine, t.arrays, c.stream);
+          results[t.index] =
+              mx::reshape(out.at(t.entry->combine_out), shape, c.stream);
+        }
+        return results;
       });
 }
 

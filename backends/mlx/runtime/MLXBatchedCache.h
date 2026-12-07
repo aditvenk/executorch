@@ -192,9 +192,14 @@ class MLXBatchedCache : public cache::Cache,
       placed_ = true;
     }
 
-    std::vector<Tensor> outs;
-    outs.reserve(groups_.size());
-    for (const auto& group : groups_) {
+    // With a batched attention override, the single-token rows (decode) of
+    // the step are updated first and then attend in one batched call; the
+    // other rows attend one sequence at a time.
+    const auto batched = sequence::batched_attention_override();
+    std::vector<std::optional<Tensor>> outs(groups_.size());
+    std::vector<std::pair<size_t, MLXSequenceCache::Staged>> staged;
+    for (size_t g = 0; g < groups_.size(); ++g) {
+      const auto& group = groups_[g];
       const Span& first = spans_[group.front()];
       std::vector<int32_t> span_positions;
       const Span& last = spans_[group.back()];
@@ -206,15 +211,39 @@ class MLXBatchedCache : public cache::Cache,
             positions.begin() + span.at,
             positions.begin() + span.at + span.q_len);
       }
-      outs.push_back(rows_.at(first.seq_id)
-                         .attend(
-                             layer,
-                             span_positions,
-                             gather(q, group, queries, s),
-                             gather(k, group, spans_, s),
-                             gather(v, group, spans_, s),
-                             scale,
-                             s));
+      auto& row = rows_.at(first.seq_id);
+      const Tensor group_q = gather(q, group, queries, s);
+      const Tensor group_k = gather(k, group, spans_, s);
+      const Tensor group_v = gather(v, group, spans_, s);
+      if (batched && group_q.shape(2) == 1 && group_k.shape(2) == 1) {
+        if (auto st = row.stage(
+                layer, span_positions, group_q, group_k, group_v, scale, s)) {
+          staged.emplace_back(g, std::move(*st));
+          continue;
+        }
+      }
+      outs[g] = row.attend(
+          layer, span_positions, group_q, group_k, group_v, scale, s);
+    }
+    if (!staged.empty()) {
+      std::vector<sequence::AttentionCall> calls;
+      calls.reserve(staged.size());
+      for (const auto& [g, st] : staged) {
+        calls.push_back(rows_.at(spans_[groups_[g].front()].seq_id).call(st));
+      }
+      auto results = (*batched)(calls);
+      if (results.size() != calls.size()) {
+        throw std::runtime_error("attend: batched attention result count");
+      }
+      for (size_t i = 0; i < staged.size(); ++i) {
+        auto& [g, st] = staged[i];
+        outs[g] = results[i]
+            ? std::move(*results[i])
+            : rows_.at(spans_[groups_[g].front()].seq_id).attend_staged(st);
+      }
+      for (auto& [g, st] : staged) {
+        rows_.at(spans_[groups_[g].front()].seq_id).commit(std::move(st));
+      }
     }
     if (groups_.size() != spans_.size()) {
       std::vector<Tensor> ordered;
@@ -222,14 +251,21 @@ class MLXBatchedCache : public cache::Cache,
       for (const Span& span : queries) {
         if (span.q_len > 0) {
           ordered.push_back(
-              tokens(outs[span.group], span.group_at, span.q_len, s));
+              tokens(*outs[span.group], span.group_at, span.q_len, s));
         }
       }
       return ordered.size() == 1 ? std::move(ordered.front())
                                  : ::mlx::core::concatenate(ordered, 2, s);
     }
-    return outs.size() == 1 ? std::move(outs.front())
-                            : ::mlx::core::concatenate(outs, 2, s);
+    if (outs.size() == 1) {
+      return std::move(*outs.front());
+    }
+    std::vector<Tensor> joined;
+    joined.reserve(outs.size());
+    for (auto& out : outs) {
+      joined.push_back(std::move(*out));
+    }
+    return ::mlx::core::concatenate(joined, 2, s);
   }
 
  protected:

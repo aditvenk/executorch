@@ -14,6 +14,8 @@
 //
 // Must run on Apple Silicon: MLX needs the Metal backend.
 
+#include "MLXAttentionOverride.h"
+#include "MLXBatchedCache.h"
 #include "MLXCache.h"
 #include "MLXSequenceCache.h"
 #include "backend_options.h" // kMLXBackendId
@@ -1287,6 +1289,115 @@ TEST_P(MLXBatchedCacheTest, RetainedBoundaryAndOlderSnapshot) {
   EXPECT_TRUE(batch_->seq_rm(*retained));
   EXPECT_TRUE(batch_->seq_rm(*older_snapshot));
   EXPECT_TRUE(batch_->seq_rm(*snapshot));
+}
+
+// With a batched attention override, a step's single-token rows are staged,
+// handed to the override in one call per layer and published after it; a row
+// it declines runs the policy's attention on its staged state.
+TEST(MLXBatchedAttentionOverrideTest, StagesDecodeRowsAndFallsBackPerCall) {
+  using namespace ::mlx::core;
+  namespace seq = ::executorch::backends::mlx::sequence;
+  constexpr int H = 2;
+  constexpr int D = 8;
+  constexpr float kScale = 0.35f;
+  auto args = flat_config(64, 2, H, D, static_cast<int>(ScalarType::Float));
+  args.config.max_write = 4;
+  args.geometry.layers[1].policy = {cache::LayerPolicy::Kind::Ring, 3};
+  MLXBatchedCache with(args.geometry, args.config);
+  MLXBatchedCache without(args.geometry, args.config);
+  std::vector<int32_t> ids;
+  for (int i = 0; i < 3; ++i) {
+    ids.push_back(*with.seq_new());
+    ASSERT_EQ(*without.seq_new(), ids.back());
+  }
+  struct Reset {
+    ~Reset() {
+      seq::set_batched_attention_override(nullptr);
+    }
+  } reset;
+  auto randn = [&](int T) {
+    return random::normal(Shape{1, H, T, D}, float32);
+  };
+  auto row = [](const array& t, int i) {
+    return slice(t, {0, 0, i, 0}, {t.shape(0), t.shape(1), i + 1, t.shape(3)});
+  };
+  // Prefill of 3, 2 and 4 tokens, without the override.
+  const std::vector<int32_t> prefill_ids{
+      ids[0], ids[0], ids[0], ids[1], ids[1], ids[2], ids[2], ids[2], ids[2]};
+  const std::vector<int32_t> prefill_positions{0, 1, 2, 0, 1, 0, 1, 2, 3};
+  const array q0 = randn(9), k0 = randn(9), v0 = randn(9);
+  for (auto* c : {&with, &without}) {
+    ASSERT_TRUE(c->declare_step(prefill_ids));
+    for (int layer = 0; layer < 2; ++layer) {
+      eval(c->attend(layer, prefill_positions, q0, k0, v0, kScale, {}));
+    }
+  }
+
+  // One decode token each: the override takes rows 0 and 2 and declines 1.
+  const std::vector<int32_t> decode_positions{3, 2, 4};
+  const array q1 = randn(3), k1 = randn(3), v1 = randn(3);
+  int layer = 0;
+  bool calls_ok = true, written = true;
+  const seq::BatchedAttentionOverride hook =
+      [&](const std::vector<seq::AttentionCall>& calls) {
+        std::vector<std::optional<array>> results(calls.size());
+        calls_ok = calls_ok && calls.size() == 3;
+        for (size_t i = 0; i < calls.size(); ++i) {
+          const auto& c = calls[i];
+          const bool swa = c.kind == seq::AttentionCall::Kind::SWA;
+          calls_ok = calls_ok && c.q.shape(2) == 1 &&
+              c.position == decode_positions[i] && swa == (layer == 1) &&
+              c.window == (swa ? 3 : 0);
+          // The row's new K/V are in the buffers the call sees.
+          const int slot = swa ? c.position % c.v.shape(2) : c.position;
+          written = written &&
+              array_equal(row(c.v, slot), row(v1, static_cast<int>(i)))
+                  .item<bool>();
+          if (i != 1) {
+            results[i] = full(c.q.shape(), 100.0f + 10 * layer + i);
+          }
+        }
+        return results;
+      };
+  ASSERT_TRUE(with.declare_step(ids));
+  ASSERT_TRUE(without.declare_step(ids));
+  for (layer = 0; layer < 2; ++layer) {
+    SCOPED_TRACE(layer);
+    seq::set_batched_attention_override(hook);
+    const auto out =
+        with.attend(layer, decode_positions, q1, k1, v1, kScale, {});
+    seq::set_batched_attention_override(nullptr);
+    const auto ref =
+        without.attend(layer, decode_positions, q1, k1, v1, kScale, {});
+    for (int i : {0, 2}) {
+      EXPECT_TRUE(allclose(
+          row(out, i), full({1, H, 1, D}, 100.0f + 10 * layer + i), 0.0f));
+    }
+    EXPECT_TRUE(allclose(row(out, 1), row(ref, 1), 1e-6f));
+  }
+  EXPECT_TRUE(calls_ok);
+  EXPECT_TRUE(written);
+
+  // Every row's K/V was published: the next step matches the reference.
+  const std::vector<int32_t> next_positions{4, 3, 5};
+  const array q2 = randn(3), k2 = randn(3), v2 = randn(3);
+  ASSERT_TRUE(with.declare_step(ids));
+  ASSERT_TRUE(without.declare_step(ids));
+  for (int l = 0; l < 2; ++l) {
+    EXPECT_TRUE(allclose(
+        with.attend(l, next_positions, q2, k2, v2, kScale, {}),
+        without.attend(l, next_positions, q2, k2, v2, kScale, {}),
+        1e-6f));
+  }
+
+  // One result per call, or the step fails.
+  seq::set_batched_attention_override(
+      [](const std::vector<seq::AttentionCall>&) {
+        return std::vector<std::optional<array>>{};
+      });
+  ASSERT_TRUE(with.declare_step(ids));
+  EXPECT_THROW(
+      with.attend(0, {5, 4, 6}, q2, k2, v2, kScale, {}), std::runtime_error);
 }
 
 INSTANTIATE_TEST_SUITE_P(

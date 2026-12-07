@@ -120,6 +120,40 @@ class AttentionLayer {
       const UpdateInfo& update,
       StreamOrDevice s,
       std::optional<detail::CachedMask>& mask) = 0;
+
+  // update_and_attend in two phases, for batched decode. stage() applies the
+  // update to a copy of the layer's state (array handles, no data) and returns
+  // it, or nullptr when the layer has no two-phase form. call() describes the
+  // attention over the staged state for batched_attention_override(), attend()
+  // computes it per call, and commit() publishes the staged state. Nothing
+  // changes before commit().
+  class Staged {
+   public:
+    virtual ~Staged() = default;
+  };
+  virtual std::unique_ptr<Staged> stage(
+      int /*position*/,
+      const Tensor& /*q*/,
+      const KV& /*incoming*/,
+      float /*scale*/,
+      const UpdateInfo& /*update*/,
+      StreamOrDevice /*s*/) const {
+    return nullptr;
+  }
+  virtual AttentionCall call(const Staged& staged) const {
+    (void)staged;
+    throw std::logic_error("sequence: layer has no staged attention");
+  }
+  virtual Tensor attend(
+      Staged& staged,
+      std::optional<detail::CachedMask>& /*mask*/) const {
+    (void)staged;
+    throw std::logic_error("sequence: layer has no staged attention");
+  }
+  virtual void commit(std::unique_ptr<Staged> staged) {
+    (void)staged;
+    throw std::logic_error("sequence: layer has no staged attention");
+  }
 };
 
 // Immutable shared factory for attention layers. Invoke the hook on the owner
@@ -499,6 +533,38 @@ class KVAttentionPolicy : public AttentionLayerFactory {
       StreamOrDevice s,
       std::optional<detail::CachedMask>& mask) const = 0;
 
+  // The two phases of update_and_attend, where it has them: update() writes
+  // the incoming K/V, attend() is the attention over the updated storage, and
+  // call() describes that attention for the overrides.
+  virtual bool two_phase() const {
+    return false;
+  }
+  virtual void update(
+      Storage& /*storage*/,
+      int /*position*/,
+      const KV& /*incoming*/,
+      StreamOrDevice /*s*/) const {
+    throw std::logic_error("sequence: policy has no two-phase form");
+  }
+  virtual AttentionCall call(
+      const Tensor& /*q*/,
+      const KV& /*buffers*/,
+      int /*position*/,
+      float /*scale*/,
+      StreamOrDevice /*s*/) const {
+    throw std::logic_error("sequence: policy has no two-phase form");
+  }
+  virtual Tensor attend(
+      Storage& /*storage*/,
+      int /*position*/,
+      const Tensor& /*q*/,
+      int /*kv_tokens*/,
+      float /*scale*/,
+      StreamOrDevice /*s*/,
+      std::optional<detail::CachedMask>& /*mask*/) const {
+    throw std::logic_error("sequence: policy has no two-phase form");
+  }
+
  protected:
   explicit KVAttentionPolicy(bool causal, bool history_updates = false)
       : is_causal(causal), allows_history_updates(history_updates) {}
@@ -528,23 +594,42 @@ class Full final : public KVAttentionPolicy {
       const KV& incoming,
       float scale,
       StreamOrDevice s,
-      std::optional<detail::CachedMask>& /*mask*/) const override {
+      std::optional<detail::CachedMask>& mask) const override {
+    update(storage, position, incoming, s);
+    return attend(storage, position, q, incoming.k.shape(2), scale, s, mask);
+  }
+  bool two_phase() const override {
+    return true;
+  }
+  void update(
+      Storage& storage,
+      int position,
+      const KV& incoming,
+      StreamOrDevice s) const override {
     storage.update(position, incoming, s);
+  }
+  AttentionCall call(
+      const Tensor& q,
+      const KV& b,
+      int position,
+      float scale,
+      StreamOrDevice s) const override {
+    return {AttentionCall::Kind::Full, q, b.k, b.v, position, 0, scale, s};
+  }
+  Tensor attend(
+      Storage& storage,
+      int position,
+      const Tensor& q,
+      int kv_tokens,
+      float scale,
+      StreamOrDevice s,
+      std::optional<detail::CachedMask>& /*mask*/) const override {
     if (const auto hook = attention_override()) {
-      const auto& b = *storage.buffers();
-      if (auto out = (*hook)(
-              {AttentionCall::Kind::Full,
-               q,
-               b.k,
-               b.v,
-               position,
-               0,
-               scale,
-               s})) {
+      if (auto out = (*hook)(call(q, *storage.buffers(), position, scale, s))) {
         return *out;
       }
     }
-    const int end = position + incoming.k.shape(2);
+    const int end = position + kv_tokens;
     const KV kv = *storage.read(0, end, s);
     return ::mlx::core::fast::scaled_dot_product_attention(
         q,
@@ -581,24 +666,44 @@ class SWA final : public KVAttentionPolicy {
       float scale,
       StreamOrDevice s,
       std::optional<detail::CachedMask>& cached_mask) const override {
+    update(storage, position, incoming, s);
+    return attend(
+        storage, position, q, incoming.k.shape(2), scale, s, cached_mask);
+  }
+  bool two_phase() const override {
+    return true;
+  }
+  void update(
+      Storage& storage,
+      int position,
+      const KV& incoming,
+      StreamOrDevice s) const override {
+    storage.update(position, incoming, s);
+  }
+  AttentionCall call(
+      const Tensor& q,
+      const KV& b,
+      int position,
+      float scale,
+      StreamOrDevice s) const override {
+    return {AttentionCall::Kind::SWA, q, b.k, b.v, position, window_, scale, s};
+  }
+  Tensor attend(
+      Storage& storage,
+      int position,
+      const Tensor& q,
+      int kv_tokens,
+      float scale,
+      StreamOrDevice s,
+      std::optional<detail::CachedMask>& cached_mask) const override {
     using namespace ::mlx::core;
     const int begin = required_history_begin(position);
-    storage.update(position, incoming, s);
     if (const auto hook = attention_override()) {
-      const auto& b = *storage.buffers();
-      if (auto out = (*hook)(
-              {AttentionCall::Kind::SWA,
-               q,
-               b.k,
-               b.v,
-               position,
-               window_,
-               scale,
-               s})) {
+      if (auto out = (*hook)(call(q, *storage.buffers(), position, scale, s))) {
         return *out;
       }
     }
-    const int end = position + incoming.k.shape(2);
+    const int end = position + kv_tokens;
     const KV kv = *storage.read(begin, end, s);
     const int T = q.shape(2), S = kv.k.shape(2);
     const bool windowed = T > 1 && window_ < S;
@@ -820,6 +925,59 @@ class KVAttentionLayer final : public AttentionLayer {
     static_assert(std::is_nothrow_move_assignable_v<Storage>);
     storage_ = std::move(staged);
     return output;
+  }
+
+  struct KVStaged final : Staged {
+    KVStaged(
+        Storage storage,
+        const Tensor& q,
+        int position,
+        int kv_tokens,
+        float scale,
+        StreamOrDevice stream)
+        : storage(std::move(storage)),
+          q(q),
+          position(position),
+          kv_tokens(kv_tokens),
+          scale(scale),
+          stream(stream) {}
+    Storage storage;
+    Tensor q;
+    int position, kv_tokens;
+    float scale;
+    StreamOrDevice stream;
+  };
+  std::unique_ptr<Staged> stage(
+      int position,
+      const Tensor& q,
+      const KV& incoming,
+      float scale,
+      const UpdateInfo& update,
+      StreamOrDevice s) const override {
+    if (!policy_->two_phase()) {
+      return nullptr;
+    }
+    auto staged = std::make_unique<KVStaged>(
+        storage_, q, position, incoming.k.shape(2), scale, s);
+    policy_->update(staged->storage, position, incoming, s);
+    require(
+        staged->storage.length() == std::max(length(), update.end),
+        "sequence: policy changed persistent growth");
+    return staged;
+  }
+  AttentionCall call(const Staged& staged) const override {
+    const auto& st = static_cast<const KVStaged&>(staged);
+    return policy_->call(
+        st.q, *st.storage.buffers(), st.position, st.scale, st.stream);
+  }
+  Tensor attend(Staged& staged, std::optional<CachedMask>& mask)
+      const override {
+    auto& st = static_cast<KVStaged&>(staged);
+    return policy_->attend(
+        st.storage, st.position, st.q, st.kv_tokens, st.scale, st.stream, mask);
+  }
+  void commit(std::unique_ptr<Staged> staged) override {
+    storage_ = std::move(static_cast<KVStaged&>(*staged).storage);
   }
 
   std::shared_ptr<const KVAttentionPolicy> policy_;
@@ -1061,6 +1219,54 @@ class MLXSequenceCache final : public cache::Cache,
         l, positions.front(), q, incoming, update, scale, s);
   }
 
+  // attend() in two phases, for batched decode (MLXBatchedCache). stage()
+  // validates like attend() and applies the update to a copy of the layer's
+  // state, publishing nothing; nullopt means the layer has no two-phase form
+  // (use attend()). call() describes the staged attention for
+  // batched_attention_override(), attend_staged() computes it per call, and
+  // commit() publishes the update. A staged update must be committed before
+  // the next attend() or stage() of this sequence.
+  struct Staged {
+    size_t layer;
+    sequence::AttentionLayer::UpdateInfo update;
+    std::unique_ptr<sequence::AttentionLayer::Staged> state;
+  };
+  std::optional<Staged> stage(
+      int layer,
+      const std::vector<int32_t>& positions,
+      const Tensor& q,
+      const Tensor& k,
+      const Tensor& v,
+      float scale,
+      StreamOrDevice s) {
+    using sequence::detail::require;
+    const size_t l = checked_layer(layer);
+    require(
+        positions.size() == 1 && k.ndim() > 2 && k.shape(2) == 1 &&
+            positions.front() >= 0,
+        "sequence: staged attention takes one token");
+    const sequence::KV incoming{k, v};
+    const auto update = layers_[l].attention->validate(
+        positions.front(), length_, q, incoming, scale);
+    check_update(l, positions.front(), incoming, update);
+    auto state = layers_[l].attention->stage(
+        positions.front(), q, stored_kv(l, incoming, s), scale, update, s);
+    if (!state) {
+      return std::nullopt;
+    }
+    return Staged{l, update, std::move(state)};
+  }
+  sequence::AttentionCall call(const Staged& staged) const {
+    return layers_[staged.layer].attention->call(*staged.state);
+  }
+  Tensor attend_staged(Staged& staged) {
+    return layers_[staged.layer].attention->attend(*staged.state, cached_mask_);
+  }
+  void commit(Staged&& staged) {
+    layers_[staged.layer].attention->commit(std::move(staged.state));
+    finish_update(staged.layer, staged.update);
+  }
+
  protected:
   void* face(cache::FaceId id) override {
     return cache::expose<cache::SequenceControl, MLXCache>(this, id);
@@ -1105,8 +1311,33 @@ class MLXSequenceCache final : public cache::Cache,
       const sequence::AttentionLayer::UpdateInfo& update,
       float scale,
       StreamOrDevice s) {
+    check_update(l, position, incoming, update);
+    Tensor output = layers_[l].attention->update_and_attend(
+        position, q, stored_kv(l, incoming, s), scale, update, s, cached_mask_);
+    finish_update(l, update);
+    return output;
+  }
+
+  // The K/V a layer writes: quantized storage is emulated by rounding the
+  // incoming K/V.
+  sequence::KV
+  stored_kv(size_t l, const sequence::KV& incoming, StreamOrDevice s) const {
+    const auto storage = layers_[l].storage;
+    if (storage == cache::KVStorage::FP32) {
+      return incoming;
+    }
+    return {
+        emulate_kv_storage(incoming.k, storage, s),
+        emulate_kv_storage(incoming.v, storage, s)};
+  }
+
+  void check_update(
+      size_t l,
+      int position,
+      const sequence::KV& incoming,
+      const sequence::AttentionLayer::UpdateInfo& update) const {
     using sequence::detail::require;
-    auto& layer = layers_[l];
+    const auto& layer = layers_[l];
     require(
         update.end >= position && update.end <= capacity_ &&
             int64_t{update.end} - position <= incoming.k.shape(2) &&
@@ -1119,21 +1350,18 @@ class MLXSequenceCache final : public cache::Cache,
           !pending_end_ || *pending_end_ == update.end,
           "sequence: unequal persistent ends");
     }
-    const sequence::KV stored = layer.storage == cache::KVStorage::FP32
-        ? incoming
-        : sequence::KV{
-              emulate_kv_storage(incoming.k, layer.storage, s),
-              emulate_kv_storage(incoming.v, layer.storage, s)};
-    Tensor output = layer.attention->update_and_attend(
-        position, q, stored, scale, update, s, cached_mask_);
+  }
+
+  void finish_update(
+      size_t l,
+      const sequence::AttentionLayer::UpdateInfo& update) {
     if (!update.overwrite) {
       pending_end_ = update.end;
-      layer.visited = true;
+      layers_[l].visited = true;
       if (++visited_count_ == layers_.size()) {
         reset_forward(update.end);
       }
     }
-    return output;
   }
 
   size_t checked_layer(int layer) const {
