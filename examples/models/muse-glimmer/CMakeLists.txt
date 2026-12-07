@@ -346,6 +346,14 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
     elseif(_batching_backend STREQUAL "mlx")
       executorch_target_copy_mlx_metallib(muse_glimmer_batching_runner)
       executorch_target_copy_mlx_metallib(muse_glimmer_batching_worker)
+      add_executable(
+        muse_glimmer_helion_attention_test tests/helion_attention_test.cpp
+      )
+      target_link_libraries(
+        muse_glimmer_helion_attention_test
+        PRIVATE muse_glimmer_batching_runtime
+      )
+      executorch_target_copy_mlx_metallib(muse_glimmer_helion_attention_test)
     endif()
     if(MUSE_GLIMMER_BUILD_CI_SMOKE)
       add_executable(
@@ -399,6 +407,9 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
                          ${MUSE_GLIMMER_MLX_TEST_FIXTURES}
         )
       endif()
+      add_test(NAME muse_glimmer_helion_attention
+               COMMAND muse_glimmer_helion_attention_test
+      )
     endif()
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "cuda")
       # Tokenizer include paths contain regex.h; keep GoogleTest and its users

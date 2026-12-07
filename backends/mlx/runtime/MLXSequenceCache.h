@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "MLXAttentionOverride.h"
 #include "MLXCache.h"
 #include "MLXKVCodec.h"
 
@@ -205,6 +206,9 @@ class Storage {
   // Addressable slots in the current view, not the backing allocation size.
   int buffer_slots() const {
     return buffers_ ? buffers_->k.shape(2) : 0;
+  }
+  const std::optional<KV>& buffers() const {
+    return buffers_;
   }
   int heads() const {
     return heads_;
@@ -526,6 +530,20 @@ class Full final : public KVAttentionPolicy {
       StreamOrDevice s,
       std::optional<detail::CachedMask>& /*mask*/) const override {
     storage.update(position, incoming, s);
+    if (const auto hook = attention_override()) {
+      const auto& b = *storage.buffers();
+      if (auto out = (*hook)(
+              {AttentionCall::Kind::Full,
+               q,
+               b.k,
+               b.v,
+               position,
+               0,
+               scale,
+               s})) {
+        return *out;
+      }
+    }
     const int end = position + incoming.k.shape(2);
     const KV kv = *storage.read(0, end, s);
     return ::mlx::core::fast::scaled_dot_product_attention(
@@ -566,6 +584,20 @@ class SWA final : public KVAttentionPolicy {
     using namespace ::mlx::core;
     const int begin = required_history_begin(position);
     storage.update(position, incoming, s);
+    if (const auto hook = attention_override()) {
+      const auto& b = *storage.buffers();
+      if (auto out = (*hook)(
+              {AttentionCall::Kind::SWA,
+               q,
+               b.k,
+               b.v,
+               position,
+               window_,
+               scale,
+               s})) {
+        return *out;
+      }
+    }
     const int end = position + incoming.k.shape(2);
     const KV kv = *storage.read(begin, end, s);
     const int T = q.shape(2), S = kv.k.shape(2);

@@ -22,8 +22,10 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 using namespace ::executorch::backends::mlx;
@@ -1097,6 +1099,88 @@ TEST(MLXSequenceControlFactoryTest, StorageListNeedsOneEntryPerLayer) {
   args.config.layer_storage = {cache::KVStorage::FP32};
   EXPECT_NO_THROW(MLXSequenceCache(args.geometry, args.config));
   EXPECT_NO_THROW(MLXBatchedCache(args.geometry, args.config));
+}
+
+// The attention override replaces the full and sliding-window policies'
+// attention after their K/V update and sees the storage buffers; nullopt keeps
+// the policy's attention (compared against a cache without the override).
+TEST(MLXSequenceAttentionOverrideTest, ReplacesFullAndSlidingAttention) {
+  using namespace ::mlx::core;
+  namespace seq = ::executorch::backends::mlx::sequence;
+  constexpr int kHeads = 2;
+  constexpr int kDim = 8;
+  auto args =
+      flat_config(16, 2, kHeads, kDim, static_cast<int>(ScalarType::Float));
+  args.config.max_write = 3;
+  args.geometry.layers[1].policy = {cache::LayerPolicy::Kind::Ring, 3};
+  MLXSequenceCache sequence(args.geometry, args.config);
+  MLXSequenceCache reference(args.geometry, args.config);
+  struct Seen {
+    seq::AttentionCall::Kind kind;
+    int position;
+    int window;
+    float newest_value;
+  };
+  std::vector<Seen> seen;
+  struct Reset {
+    ~Reset() {
+      seq::set_attention_override(nullptr);
+    }
+  } reset;
+  const seq::AttentionOverride hook =
+      [&](const seq::AttentionCall& c) -> std::optional<array> {
+    const int newest = c.position + c.q.shape(2) - 1;
+    const int slot = c.kind == seq::AttentionCall::Kind::SWA
+        ? newest % c.v.shape(2)
+        : newest;
+    array v = slice(c.v, {0, 0, slot, 0}, {1, 1, slot + 1, 1});
+    eval(v);
+    seen.push_back({c.kind, c.position, c.window, v.item<float>()});
+    if (c.kind == seq::AttentionCall::Kind::SWA) {
+      return std::nullopt;
+    }
+    return full(c.q.shape(), 7.0f, float32);
+  };
+  auto forward = [&](int position, const std::vector<float>& data) {
+    const int n = static_cast<int>(data.size());
+    std::vector<int32_t> positions(data.size());
+    std::iota(positions.begin(), positions.end(), position);
+    auto values = [&](const std::vector<float>& rows) {
+      const int m = static_cast<int>(rows.size());
+      return broadcast_to(
+          array(rows.data(), {1, 1, m, 1}), {1, kHeads, m, kDim});
+    };
+    const auto q = zeros({1, kHeads, n, kDim}, float32);
+    const auto k = zeros({1, kHeads, n, kDim}, float32);
+    seq::set_attention_override(hook);
+    const auto full_out =
+        sequence.attend(0, positions, q, k, values(data), 1.0f, {});
+    const auto swa_out =
+        sequence.attend(1, positions, q, k, values(data), 1.0f, {});
+    seq::set_attention_override(nullptr);
+    reference.attend(0, positions, q, k, values(data), 1.0f, {});
+    const auto swa_ref =
+        reference.attend(1, positions, q, k, values(data), 1.0f, {});
+    EXPECT_TRUE(allclose(full_out, full(q.shape(), 7.0f, float32), 0.0f));
+    EXPECT_TRUE(allclose(swa_out, swa_ref, 0.0f));
+  };
+  forward(0, {1, 2, 3});
+  forward(3, {4});
+  EXPECT_EQ(sequence.length(), 4);
+  ASSERT_EQ(seen.size(), 4u);
+  const std::vector<std::tuple<seq::AttentionCall::Kind, int, int, float>>
+      expected{
+          {seq::AttentionCall::Kind::Full, 0, 0, 3.0f},
+          {seq::AttentionCall::Kind::SWA, 0, 3, 3.0f},
+          {seq::AttentionCall::Kind::Full, 3, 0, 4.0f},
+          {seq::AttentionCall::Kind::SWA, 3, 3, 4.0f}};
+  for (size_t i = 0; i < seen.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(seen[i].kind, std::get<0>(expected[i]));
+    EXPECT_EQ(seen[i].position, std::get<1>(expected[i]));
+    EXPECT_EQ(seen[i].window, std::get<2>(expected[i]));
+    EXPECT_EQ(seen[i].newest_value, std::get<3>(expected[i]));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

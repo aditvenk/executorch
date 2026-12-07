@@ -10,6 +10,7 @@
 #include <executorch/backends/mlx/runtime/backend_options.h>
 #include <executorch/examples/models/muse-glimmer/runtime/engine/dflash2_sampling.h>
 #include <executorch/examples/models/muse-glimmer/runtime/engine/sampling.h>
+#include <executorch/examples/models/muse-glimmer/runtime/helion_attention.h>
 #include <executorch/examples/models/muse-glimmer/runtime/model_embeddings.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
@@ -403,6 +404,7 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
             config.max_sessions));
     executor->dflash_ = std::move(dflash);
     executor->target_taps_ = target_taps;
+    helion_attention::install_from_env();
     return MuseGlimmerBackend{std::move(executor), spec};
 #if ET_HAS_EXCEPTIONS
   } catch (const std::exception& error) {
