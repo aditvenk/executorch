@@ -11,16 +11,18 @@
 // index's), one with neither is not used, and malformed indexes (an unknown
 // kind, a partial that reads o, a kernel without its named outputs, an entry
 // without a scale) fail to load. The T-ladder: a call without an entry at its
-// rows runs a larger rows' ladder entry on its zero-padded query, inside the
-// buffer (full) or within slots - window + 1 rows (sliding), never an entry
-// without "ladder": true, and MG_HELION_LADDER=0 leaves it out; its kernel
-// writes q + the row's position, so the test sees the rows and positions it
-// got.
+// rows runs a larger rows' ladder entry on its zero-padded query, slid back to
+// end at the buffer's end (full) or within slots - window + 1 rows (sliding),
+// never an entry without "ladder": true. A call no single entry takes splits
+// into consecutive parts, in a shape with rungs and within the part limit.
+// MG_HELION_LADDER=0 leaves both out. The ladder kernels write q + the row's
+// position, so the test sees the rows and positions each part got.
 
 #include <executorch/examples/models/muse-glimmer/runtime/helion_attention.h>
 
 #include <unistd.h>
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -152,17 +154,36 @@ struct CallArrays {
   }
 };
 
-// The rows the index's kernels would run for a full call (0: declined).
+// Rows, padded rows and rows in front, per part.
+using Parts = std::vector<std::array<int, 3>>;
+
+// The parts the index's kernels would run for a call; empty: declined.
+Parts parts_of(
+    const std::filesystem::path& path,
+    seq::AttentionCall::Kind kind,
+    int slots,
+    int window,
+    int rows,
+    int position) {
+  const CallArrays arrays(rows, slots);
+  const auto index = helion::load_index(path);
+  Parts parts;
+  for (const auto& part :
+       helion::find_entry(*index, arrays.call(kind, position, window))) {
+    parts.push_back({part.rows, part.padded, part.offset});
+  }
+  return parts;
+}
+
+// The rows a full call's one part runs (0: declined or split).
 int padded_rows(
     const std::filesystem::path& index,
     int slots,
     int rows,
     int position) {
-  const CallArrays arrays(rows, slots);
-  const auto match = helion::find_entry(
-      *helion::load_index(index),
-      arrays.call(seq::AttentionCall::Kind::Full, position, 0));
-  return match.entry ? match.rows : 0;
+  const auto parts =
+      parts_of(index, seq::AttentionCall::Kind::Full, slots, 0, rows, position);
+  return parts.size() == 1 ? parts[0][1] : 0;
 }
 
 // The installed hook on a call of `rows` rows at `position`: nullopt if
@@ -256,6 +277,8 @@ int main() {
   // slots with window 5 (4 <= 8 - 5 + 1) and 9 slots with window 7 (4 > 3);
   // full 32 slots without "ladder": true.
   using Kind = seq::AttentionCall::Kind;
+  write(dir / "positions1.json", positions_partial(1));
+  write(dir / "positions2.json", positions_partial(2));
   write(dir / "positions4.json", positions_partial(4));
   write(dir / "positions8.json", positions_partial(8));
   CHECK(
@@ -279,10 +302,16 @@ int main() {
       positions_seen(Kind::Full, 16, 0, 3, 12) == true,
       "3 rows ending 4 padded rows at the buffer's end not padded");
   CHECK(
-      !positions_seen(Kind::Full, 16, 0, 3, 13),
-      "padded rows past the buffer taken");
+      positions_seen(Kind::Full, 16, 0, 3, 13) == true &&
+          parts_of(dir / "index.json", Kind::Full, 16, 0, 3, 13) ==
+              (Parts{{3, 4, 1}}),
+      "3 rows ending at the buffer's end not padded back to end there");
+  // No rung above 5 rows: a split, 4 rows exact, then 1 padded to 4.
+  CHECK(positions_seen(Kind::Full, 16, 0, 5, 2) == true, "5 rows not split");
   CHECK(
-      !positions_seen(Kind::Full, 16, 0, 5, 2), "5 rows taken without a rung");
+      parts_of(dir / "index.json", Kind::Full, 16, 0, 5, 2) ==
+          (Parts{{4, 4, 0}, {1, 4, 0}}),
+      "5 rows not split into 4 and 1 padded to 4");
   CHECK(
       positions_seen(Kind::SWA, 8, 5, 3, 21) == true,
       "sliding 3 rows not padded to 4 <= slots - window + 1");
@@ -304,7 +333,10 @@ int main() {
       padded_rows(index, 16, 3, 8) == 8,
       "3 rows at live 11 (padded live 12, past rows 4's range) did not pick 8");
   CHECK(padded_rows(index, 16, 5, 2) == 8, "5 rows did not pick rows 8");
-  CHECK(padded_rows(index, 16, 5, 9) == 0, "5 rows padded past the buffer");
+  CHECK(
+      parts_of(index, Kind::Full, 16, 0, 5, 9) == (Parts{{5, 8, 1}}) &&
+          positions_seen(Kind::Full, 16, 0, 5, 9) == true,
+      "5 rows 2 short of the buffer's end not padded to 8, 1 row in front");
   CHECK(positions_seen(Kind::Full, 16, 0, 5, 2) == true, "5 rows not padded");
   CHECK(positions_seen(Kind::Full, 16, 0, 3, 8) == true, "3 rows not padded");
   // The batched hook leaves padded calls to the per-call hook.
@@ -316,8 +348,82 @@ int main() {
           (*seq::attention_override())(rung_only),
       "batched hook took a padded call, or the per-call hook declined it");
 
+  // Splits over 16 slots with exact rows 1 and a rows-4 rung: 7 rows, more
+  // than the largest rung, run 4 rows, then 3 padded to 4 (back from the
+  // buffer's end there). Sliding: 8 slots, window 5, exact rows 1 and 2, a
+  // rows-4 rung up to live 23: 3 rows past it split.
+  CHECK(
+      installs(
+          dir,
+          ladder_entry("full", 16, "", false, 1) + ", " +
+              ladder_entry("full", 16, "") + ", " +
+              ladder_entry("swa", 8, R"("window": 5, )", false, 1) + ", " +
+              ladder_entry("swa", 8, R"("window": 5, )", false, 2) + ", " +
+              ladder_entry("swa", 8, R"("window": 5, "max_live": 23, )")),
+      "split index refused");
+  CHECK(
+      parts_of(index, Kind::Full, 16, 0, 7, 8) == (Parts{{4, 4, 0}, {3, 4, 0}}),
+      "7 rows not split into 4 and 3 padded to 4");
+  CHECK(
+      parts_of(index, Kind::Full, 16, 0, 7, 9) == (Parts{{4, 4, 0}, {3, 4, 1}}),
+      "7 rows at the buffer's end not split into 4 and 3 padded back to 4");
+  CHECK(
+      positions_seen(Kind::Full, 16, 0, 7, 9) == true,
+      "a split call's parts got wrong rows or positions");
+  CHECK(
+      parts_of(index, Kind::SWA, 8, 5, 3, 18) == (Parts{{3, 4, 0}}),
+      "sliding 3 rows not padded to 4");
+  CHECK(
+      parts_of(index, Kind::SWA, 8, 5, 3, 20) == (Parts{{2, 2, 0}, {1, 1, 0}}),
+      "sliding 3 rows past the rung's live range not split into 2 and 1");
+  CHECK(
+      positions_seen(Kind::SWA, 8, 5, 3, 20) == true,
+      "a split sliding call's parts got wrong rows or positions");
+  const CallArrays seven_rows(7, 16);
+  const auto split_call = seven_rows.call(Kind::Full, 9, 0);
+  CHECK(
+      seq::batched_attention_override() &&
+          !(*seq::batched_attention_override())({split_call}).at(0),
+      "batched hook took a split call");
+  // A split needs parts that cover the call: a rows-4 rung up to live 7 takes
+  // 4 of 9 rows, no entry the next 4.
+  CHECK(
+      installs(dir, ladder_entry("full", 16, R"("max_live": 7, )")),
+      "uncoverable index refused");
+  CHECK(
+      parts_of(index, Kind::Full, 16, 0, 9, 0).empty(),
+      "9 rows split although no entry takes rows 4 to 8");
+  // At most ceil(T / largest rung) + 1 parts: a rows-8 rung up to live 9 and
+  // exact rows 1 would take 12 rows in 8 and four 1-row parts.
+  CHECK(
+      installs(
+          dir,
+          ladder_entry("full", 16, R"("max_live": 9, )", true, 8) + ", " +
+              ladder_entry("full", 16, "", false, 1)),
+      "part-limit index refused");
+  CHECK(
+      parts_of(index, Kind::Full, 16, 0, 12, 0).empty(),
+      "12 rows split into more than 3 parts");
+  CHECK(
+      installs(
+          dir,
+          ladder_entry("full", 16, "", false, 1) + ", " +
+              ladder_entry("full", 16, "", false, 4)),
+      "rungless index refused");
+  CHECK(
+      parts_of(index, Kind::Full, 16, 0, 7, 9).empty(),
+      "a shape without rungs split a call");
+
   setenv("MG_HELION_LADDER", "0", 1);
-  CHECK(installs(dir, ladder_entry("full", 16, "")), "ladder index refused");
+  CHECK(
+      installs(
+          dir,
+          ladder_entry("full", 16, "") + ", " +
+              ladder_entry("full", 16, "", false, 1)),
+      "ladder index refused");
+  CHECK(
+      !positions_seen(Kind::Full, 16, 0, 5, 2),
+      "MG_HELION_LADDER=0: 5 rows split");
   CHECK(
       !positions_seen(Kind::Full, 16, 0, 3, 2),
       "MG_HELION_LADDER=0: 3 rows padded");
