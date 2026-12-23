@@ -2438,6 +2438,12 @@ class Interpreter {
     }
 
     size_t idx = 0;
+    constexpr size_t kAsyncKickoffMinChain = 128;
+    constexpr size_t kAsyncKickoffMax = 512;
+    size_t next_async_flush = (!accumulate_only && !st.is_init_chain &&
+                               chain.size() >= kAsyncKickoffMinChain)
+        ? 64
+        : 0;
     for (const auto& instr : chain) {
       st.begin_op(idx, op_name(instr.op));
       if (instr.op == OpCode::SCAN) {
@@ -2465,6 +2471,15 @@ class Interpreter {
       }
 
       ++idx;
+
+      // Pipeline CPU graph construction with GPU execution on long chains:
+      // non-blocking async_eval at an exponential instruction ramp wakes Metal
+      // early without adding command-buffer splits across the rest of the chain.
+      if (next_async_flush != 0 && idx >= next_async_flush &&
+          async_eval_instruction_tensors(instr, st)) {
+        next_async_flush =
+            (next_async_flush < kAsyncKickoffMax) ? next_async_flush * 2 : 0;
+      }
 
       if (threshold != 0 && !accumulate_only && pending_bytes >= threshold) {
         evaluate_state_tensors(st);
@@ -2540,6 +2555,29 @@ class Interpreter {
     if (!live.empty()) {
       ::mlx::core::eval(live);
     }
+  }
+
+  // Schedule non-blocking evaluation of any pending temporary tensors touched
+  // by `instr` so the GPU starts executing early work while the CPU builds the
+  // rest of the chain. Returns true if at least one pending tensor was queued.
+  static bool async_eval_instruction_tensors(
+      const Instruction& instr,
+      ExecutionState& st) {
+    std::vector<::mlx::core::array> pending;
+    for_each_tid(instr, [&](Tid id) {
+      if (id.idx >= st.mutable_buffer_end) {
+        const uint32_t slot = st.tensor_index(id);
+        if (slot < st.tensors.size() && st.tensors[slot].has_value() &&
+            !st.tensors[slot]->is_available()) {
+          pending.push_back(*st.tensors[slot]);
+        }
+      }
+    });
+    if (pending.empty()) {
+      return false;
+    }
+    ::mlx::core::async_eval(pending);
+    return true;
   }
 
   size_t eval_threshold_bytes_{0};

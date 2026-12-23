@@ -126,6 +126,36 @@ inline batching::Token sample_top_k_row(
   return static_cast<batching::Token>(kept[order[drawn]]);
 }
 
+// Fused samplability check + argmax for greedy/draft rows: rejects rows with
+// any NaN/+inf or no finite logit, breaking ties by lowest token index exactly
+// as samplable_row() + argmax_index() does.
+inline std::optional<batching::Token> samplable_and_argmax(
+    const float* values,
+    int64_t vocab_size) {
+  if (vocab_size <= 0) {
+    return std::nullopt;
+  }
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  bool rejected = false;
+  bool has_finite = false;
+  float best_val = -kInf;
+  for (int64_t token = 0; token < vocab_size; ++token) {
+    const float value = values[token];
+    rejected |= (value != value) | (value == kInf);
+    has_finite |= (value > -kInf) & (value < kInf);
+    best_val = std::fmax(best_val, value);
+  }
+  if (rejected || !has_finite) {
+    return std::nullopt;
+  }
+  for (int64_t token = 0; token < vocab_size; ++token) {
+    if (values[token] == best_val) {
+      return static_cast<batching::Token>(token);
+    }
+  }
+  return std::nullopt;
+}
+
 // Samples one row of float32 logits, or yields nothing for a row that
 // `samplable_row` rejects, whatever its temperature. Greedy and draft rows
 // take the argmax. Other rows apply temperature, top-k, then top-p over the
@@ -139,11 +169,11 @@ inline std::optional<batching::Token> sample_logits_row(
     batching::Position prediction_position,
     bool draft,
     ::muse_glimmer::SamplingWorkspace& workspace) {
+  if (draft || params.temperature <= 0.0f) {
+    return samplable_and_argmax(values, vocab_size);
+  }
   if (!samplable_row(values, vocab_size)) {
     return std::nullopt;
-  }
-  if (draft || params.temperature <= 0.0f) {
-    return ::muse_glimmer::argmax_index(values, vocab_size);
   }
   auto rng = draw_rng(seed, prediction_position, 0);
   if (params.top_k > 0 && params.top_k < vocab_size) {
